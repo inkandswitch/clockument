@@ -4,14 +4,12 @@ use std::{
 };
 
 use crate::{
-    dependency::ReconcileError::DidNotMaterialize,
-    document_ref::DocumentRef,
+    dependency::ReconcileError::DidNotMaterialize, document_ref::DocumentRef,
     gated_storage::DocumentSyncer,
-    persistence::{NegligenceDecision, PersistenceError},
 };
 use async_trait::async_trait;
-use automerge::{ChangeHash, PatchLog, transaction::Transaction};
-use future_form::{FutureForm, Sendable};
+use automerge::{PatchLog, transaction::Transaction};
+use future_form::Sendable;
 use sedimentree_core::id::SedimentreeId;
 use std::fmt::Debug;
 use subduction_core::{peer::id::PeerId, storage::traits::Storage};

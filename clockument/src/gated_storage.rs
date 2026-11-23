@@ -1,34 +1,27 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     convert::Infallible,
-    error::Error,
     sync::Arc,
 };
 
 use async_trait::async_trait;
-use automerge::{Automerge, transaction::Transaction};
-use future_form::{FutureForm, Local, Sendable, future_form};
+use automerge::{Automerge, AutomergeError, transaction::Transaction};
+use future_form::{FutureForm, Sendable, future_form};
 use sedimentree_core::{
     blob::Blob,
     fragment::Fragment,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
-use subduction_core::{
-    peer::id::PeerId,
-    remote_heads::RemoteHeads,
-    storage::traits::Storage,
-    subduction::{Subduction, SubductionFutureForm},
-};
+use subduction_core::{peer::id::PeerId, remote_heads::RemoteHeads, storage::traits::Storage};
 use subduction_crypto::verified_meta::VerifiedMeta;
 use thiserror::Error;
 
 use crate::{
     dependency::{
-        Claimant, Claims, DependencyResolution, DependencyResolver, DocumentStore, ReconcileError,
+        Claimant, Claims, DependencyResolution, DependencyResolver, DocumentStore,
         reconcile_dependencies,
     },
-    document_ref::DocumentRef,
     heads::Heads,
 };
 
@@ -63,18 +56,6 @@ pub trait DocumentSyncer: Send + Sync + 'static {
     ) -> Result<RemoteHeads, Self::Error>;
 
     async fn peers(&self) -> HashSet<PeerId>;
-}
-
-/// Tracks our pending
-struct OpCache {
-    // I think std works here
-    cache: std::sync::Mutex<HashMap<DocumentRef, Arc<std::sync::Mutex<CommandBuffer>>>>,
-}
-
-#[derive(Copy, Clone)]
-enum StorageMode {
-    Saved,
-    Deleted,
 }
 
 enum Command {
@@ -243,6 +224,8 @@ pub enum GatedStorageError<
     Store(MaterializerError),
     #[error(transparent)]
     Storage(InnerStorageError),
+    #[error(transparent)]
+    Automerge(AutomergeError),
 }
 
 impl<
@@ -356,7 +339,7 @@ impl<
         let mut existing_doc = (*existing_doc).clone();
         // TODO: very very important; the data could change between the size check, apply, and here
         // Apply the transient data
-        Self::apply_blobs(command_buffer.blobs(), &mut existing_doc);
+        Self::apply_blobs(command_buffer.blobs(), &mut existing_doc)?;
         Ok((existing_doc, heads_before))
     }
 
@@ -389,17 +372,20 @@ impl<
         let mut doc = Automerge::new();
 
         // Apply the existing data
-        Self::apply_blobs(blobs, &mut doc);
+        Self::apply_blobs(blobs, &mut doc)?;
 
         let heads_before = doc.get_heads().into();
 
         // TODO: very very important; the data could change between the size check, apply, and here
         // Apply the transient data
-        Self::apply_blobs(command_buffer.blobs(), &mut doc);
+        Self::apply_blobs(command_buffer.blobs(), &mut doc)?;
         Ok((doc, heads_before))
     }
 
-    pub fn apply_blobs(blobs: Vec<Blob>, doc: &mut Automerge) {
+    pub fn apply_blobs(
+        blobs: Vec<Blob>,
+        doc: &mut Automerge,
+    ) -> Result<(), GatedStorageError<InnerStorage::Error, Store::Error>> {
         let mut blobs = blobs;
         // Sort the blob by size, because Brooke told me to (I forgor why)
         blobs.sort_by(|a, b| b.contents().len().cmp(&a.contents().len()));
@@ -411,7 +397,9 @@ impl<
                     acc.extend(el);
                     acc
                 });
-        doc.load_incremental(&concat);
+        doc.load_incremental(&concat)
+            .map_err(|e| GatedStorageError::Automerge(e))?;
+        Ok(())
     }
 }
 
@@ -682,7 +670,15 @@ impl<
             // This will also put any excess data from the inner storage into the Automerge store. This ensures
             // that whenever we write data to the inner storage, we also write the data to the local AM storage.
             // The reverse is not true; users need to explicitly insert into Automerge storage first, then Subduction, for new data.
-            inner.apply_commands(id, commands).await;
+
+            match inner.apply_commands(id, commands).await {
+                Ok(()) => (),
+                // TODO: What do we actually want to do in case of error?
+                Err(e) => {
+                    tracing::error!("Error while trying to apply commands {e}");
+                    return;
+                }
+            }
 
             // After we apply the commands, we have a local claim to the heads.
             {
@@ -1018,7 +1014,7 @@ where
         let len = commits.len() + fragments.len();
         Async::from_future(async move {
             self.try_op(sedimentree_id, Command::SaveBatch(commits, fragments))
-                .await;
+                .await?;
             Ok(len)
         })
     }
