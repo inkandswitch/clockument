@@ -1,9 +1,10 @@
 use std::fmt::Display;
 
 use automerge::ChangeHash;
+use autosurgeon::Reconciler;
 use autosurgeon::reconcile::SeqReconciler;
 use autosurgeon::{Hydrate, HydrateError, ReadDoc, Reconcile, hydrate_prop};
-use autosurgeon::Reconciler;
+use sedimentree_core::loose_commit::id::CommitId;
 
 // todo: should this be nonempty?
 #[derive(Debug, Clone, Hash, Default)]
@@ -123,5 +124,17 @@ impl From<Vec<ChangeHash>> for Heads {
     }
 }
 
+impl From<Vec<CommitId>> for Heads {
+    fn from(mut value: Vec<CommitId>) -> Self {
+        value.sort();
+        value.dedup();
+        Self(
+            value
+                .into_iter()
+                .map(|b| ChangeHash(*b.as_bytes()))
+                .collect(),
+        )
+    }
+}
 
 // todo: tests, esp with autosurgeon

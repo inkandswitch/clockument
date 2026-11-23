@@ -16,7 +16,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    coordinator::worker::{DependencyTree, PersistenceWorker, Rebroadcast},
+    coordinator::worker::{PersistenceWorker, Rebroadcast},
     dependency::DependencyResolver,
     document_ref::DocumentRef,
     heads::Heads,
