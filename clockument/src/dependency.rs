@@ -33,30 +33,28 @@ pub trait DependencyResolver: Send + Sync + Debug + 'static {
     fn max_search_depth(&self) -> Option<usize>;
 }
 
-/// Allows access to the source-of-truth Automerge store.
+/// Allows access to the materialization cache, provided by the user (not Subduction).
+/// The naive approach is simply a pass-through to Sedimentree storage, rematerializing the document
+/// from sedimentrees every time. However, this is expensive, so a cache should be maintained instead.
+/// This cache should be kept up-to-date with Sedimentree storage: it should never be ahead of Sedimentree storage,
+/// so all new data must be inserted into Sedimentree storage directly. Then, on every materialization request,
+/// the cache can re-check to see if it must update from storage.
 #[async_trait]
-pub trait DocumentStore: Send + Sync + Debug + 'static {
+pub trait MaterializationCache: Send + Sync + Debug + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Access the current stored version of the Automerge document.
+    /// Access the current stored version of the Automerge document, passing through the cache from Sedimentree storage.
     async fn materialize_document(
         &self,
         id: SedimentreeId,
     ) -> Result<Option<Arc<Automerge>>, Self::Error>;
 
-    /// One-way put from Sedimentree storage into the store.
-    /// Inserts the other way should be controlled from the user and use Subduction.insert().
-    /// This is called whenever data is inserted into the SedimentreeStorage, to ensure both versions remain in-sync.
-    /// This should only return once the put is actually complete (and has_heads will resolve true, etc.)
-    async fn put_from_sedimentree_storage<S: Storage<Sendable>>(
-        &self,
-        id: SedimentreeId,
-        storage: Arc<S>,
-    ) -> Result<(), Self::Error>;
-
+    /// Whether the underlying Sedimentree storage has a document with the provided heads.
+    /// Because heads can be buried beneath strata, the document must be materialized for this check.
     async fn has_heads(&self, id: SedimentreeId, heads: &Heads) -> Result<bool, Self::Error>;
 
-    async fn size_on_disk(&self, id: SedimentreeId) -> Result<usize, Self::Error>;
+    /// The uncompressed, post-materialization size of a document.
+    async fn size(&self, id: SedimentreeId) -> Result<usize, Self::Error>;
 }
 
 use automerge::Automerge;
@@ -108,12 +106,12 @@ struct DependencyMap(HashMap<SedimentreeId, (Heads, Heads)>);
 /// This will ensure that all versions of the dependency tree are in sync (SedimentreeStorage, all peers).
 pub async fn reconcile_dependencies<
     Syncer: DocumentSyncer,
-    Store: DocumentStore,
+    Cache: MaterializationCache,
     Resolver: DependencyResolver,
 >(
     syncer: Arc<Syncer>,
     resolver: Arc<Resolver>,
-    store: Arc<Store>,
+    cache: Arc<Cache>,
     doc: Arc<Automerge>,
     heads_before: Heads,
     heads_after: Heads,
@@ -142,7 +140,7 @@ pub async fn reconcile_dependencies<
         visited.insert(dep_ref.clone());
         let syncer = syncer.clone();
         let resolver = resolver.clone();
-        let materializer = store.clone();
+        let materializer = cache.clone();
         let claims = claims.clone();
         pending.spawn(async move {
             (
@@ -189,7 +187,7 @@ pub async fn reconcile_dependencies<
                             visited.insert(dep_ref.clone());
                             let syncer = syncer.clone();
                             let resolver = resolver.clone();
-                            let materializer = store.clone();
+                            let materializer = cache.clone();
                             let claims = claims.clone();
                             pending.spawn(async move {
                                 (
@@ -228,9 +226,9 @@ pub async fn reconcile_dependencies<
 #[derive(Error, Debug, Clone)]
 pub enum ReconcileError {
     // todo: consider using generics instead of dyn
-    #[error("automerge store error: {0}")]
-    Store(Arc<dyn std::error::Error + Send + Sync>),
-    #[error("automerge store claimed it didn't have a document to materialize")]
+    #[error("materialization cache error: {0}")]
+    Materialization(Arc<dyn std::error::Error + Send + Sync>),
+    #[error("materialization cache claimed it didn't have a document to materialize")]
     DidNotMaterialize,
 }
 
@@ -250,12 +248,12 @@ enum Reconciliation {
 
 async fn reconcile_dependency<
     Syncer: DocumentSyncer,
-    Store: DocumentStore,
+    Cache: MaterializationCache,
     Resolver: DependencyResolver,
 >(
     syncer: Arc<Syncer>,
     resolver: Arc<Resolver>,
-    store: Arc<Store>,
+    cache: Arc<Cache>,
     depth: usize,
     id: SedimentreeId,
     // The heads of the already-stored dependency (empty if there was none, and this is new)
@@ -272,10 +270,10 @@ async fn reconcile_dependency<
     let mut successful_peers = HashSet::new();
 
     // Start by checking if we already have it locally
-    let mut found = store
+    let mut found = cache
         .has_heads(id, &heads_after)
         .await
-        .map_err(|e| ReconcileError::Store(Arc::new(e)))?;
+        .map_err(|e| ReconcileError::Materialization(Arc::new(e)))?;
 
     // If we don't have it locally, iterate through peers until we do find it
     // TODO: prioritize by claimed peers
@@ -287,10 +285,10 @@ async fn reconcile_dependency<
             match result {
                 // The sync succeeded
                 Ok(_) => {
-                    found = store
+                    found = cache
                         .has_heads(id, &heads_after)
                         .await
-                        .map_err(|e| ReconcileError::Store(Arc::new(e)))?;
+                        .map_err(|e| ReconcileError::Materialization(Arc::new(e)))?;
                     if found {
                         successful_peers.insert(peer);
                         break;
@@ -368,10 +366,10 @@ async fn reconcile_dependency<
     // Now that we surely have the dependency, materialize it for sub-dependencies.
 
     // TODO: We should cache dependencies for refs so we don't do this again and again for unchanging docs
-    let Some(doc) = store
+    let Some(doc) = cache
         .materialize_document(id)
         .await
-        .map_err(|e| ReconcileError::Store(Arc::new(e)))?
+        .map_err(|e| ReconcileError::Materialization(Arc::new(e)))?
     else {
         return Err(DidNotMaterialize);
     };

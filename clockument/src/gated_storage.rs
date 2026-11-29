@@ -12,18 +12,37 @@ use sedimentree_core::{
     fragment::Fragment,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
+    sedimentree::Sedimentree,
 };
-use subduction_core::{peer::id::PeerId, remote_heads::RemoteHeads, storage::traits::Storage};
+use subduction_core::{
+    minimized_tree_store::MinimizedTreeStore, peer::id::PeerId, remote_heads::RemoteHeads,
+    storage::traits::Storage,
+};
 use subduction_crypto::verified_meta::VerifiedMeta;
 use thiserror::Error;
 
 use crate::{
     dependency::{
-        Claimant, Claims, DependencyResolution, DependencyResolver, DocumentStore,
+        Claimant, Claims, DependencyResolution, DependencyResolver, MaterializationCache,
         reconcile_dependencies,
     },
     heads::Heads,
 };
+
+// TODO (Biggest one): We need to tell the next layer up that ops have happend, once they happen.
+//
+// Sedimentree storage (RedbStorage)
+//         |
+// GatedStorage- Need to tell custom MTS that ops happened when we push to redbstorage (call merge), otherwise noop
+//         |
+// (Gated) Minimized tree store - call merge() on this!!!
+//         |
+// Subduction
+//         |
+// User
+
+// Then, we need to adjust our assumptions to make DocumentStore a cache layer. Sedimentree storage
+// is canonical!
 
 pub enum ClockumentIdentification {
     /// We have confirmed explicitly that this IS a clockument and always will be.
@@ -163,26 +182,29 @@ impl CommandBuffer {
 pub struct GatedStorage<
     InnerStorage: Storage<Sendable>,
     Identifier: ClockumentIdentifier,
-    Store: DocumentStore,
+    Cache: MaterializationCache,
     Syncer: DocumentSyncer,
     Resolver: DependencyResolver,
+    MinimizedStore: MinimizedTreeStore<future_form::Sendable> + Send + Sync + 'static,
 > {
-    inner: GatedStorageInner<InnerStorage, Identifier, Store, Syncer, Resolver>,
+    inner: GatedStorageInner<InnerStorage, Identifier, Cache, Syncer, Resolver, MinimizedStore>,
 }
 
 struct GatedStorageInner<
     InnerStorage: Storage<Sendable>,
     Identifier: ClockumentIdentifier,
-    Store: DocumentStore,
+    Cache: MaterializationCache,
     Syncer: DocumentSyncer,
     Resolver: DependencyResolver,
+    MinimizedStore: MinimizedTreeStore<future_form::Sendable> + Send + Sync + 'static,
 > {
     inner_storage: Arc<InnerStorage>,
     is_clockument_cache: Arc<std::sync::Mutex<HashMap<SedimentreeId, bool>>>,
     clockument_identifier: Arc<Identifier>,
-    store: Arc<Store>,
+    cache: Arc<Cache>,
     dependency_resolver: Arc<Resolver>,
     syncer: Arc<Syncer>,
+    minimized_store: Arc<MinimizedStore>,
 
     // Identifies which peers have claimed to have which heads. Monotonically increasing.
     // Allows us to check claims against actual presence: a pending insertion is only discarded if
@@ -194,20 +216,22 @@ struct GatedStorageInner<
 impl<
     InnerStorage: Storage<Sendable>,
     Identifier: ClockumentIdentifier,
-    Store: DocumentStore,
+    Cache: MaterializationCache,
     Syncer: DocumentSyncer,
     Resolver: DependencyResolver,
-> Clone for GatedStorageInner<InnerStorage, Identifier, Store, Syncer, Resolver>
+    MinimizedStore: MinimizedTreeStore<future_form::Sendable> + Send + Sync + 'static,
+> Clone for GatedStorageInner<InnerStorage, Identifier, Cache, Syncer, Resolver, MinimizedStore>
 {
     fn clone(&self) -> Self {
         Self {
-            inner_storage: Arc::clone(&self.inner_storage),
-            is_clockument_cache: Arc::clone(&self.is_clockument_cache),
-            clockument_identifier: Arc::clone(&self.clockument_identifier),
-            store: Arc::clone(&self.store),
-            dependency_resolver: Arc::clone(&self.dependency_resolver),
-            syncer: Arc::clone(&self.syncer),
-            claims: Default::default(),
+            inner_storage: (self.inner_storage).clone(),
+            is_clockument_cache: (self.is_clockument_cache).clone(),
+            clockument_identifier: (&self.clockument_identifier).clone(),
+            cache: (&self.cache).clone(),
+            dependency_resolver: (&self.dependency_resolver).clone(),
+            syncer: (&self.syncer).clone(),
+            claims: self.claims.clone(),
+            minimized_store: (&self.minimized_store).clone(),
         }
     }
 }
@@ -221,7 +245,7 @@ pub enum GatedStorageError<
     // Resolver: DependencyResolver,
 > {
     #[error(transparent)]
-    Store(MaterializerError),
+    Materialization(MaterializerError),
     #[error(transparent)]
     Storage(InnerStorageError),
     #[error(transparent)]
@@ -231,20 +255,25 @@ pub enum GatedStorageError<
 impl<
     InnerStorage: Storage<Sendable> + Sync + Send,
     Identifier: ClockumentIdentifier,
-    Store: DocumentStore,
+    Cache: MaterializationCache,
     Syncer: DocumentSyncer,
     Resolver: DependencyResolver,
-> GatedStorageInner<InnerStorage, Identifier, Store, Syncer, Resolver>
+    MinimizedStore: MinimizedTreeStore<future_form::Sendable> + Send + Sync + 'static,
+> GatedStorageInner<InnerStorage, Identifier, Cache, Syncer, Resolver, MinimizedStore>
 {
     // TODO: Very very important. Explicitly lock clockuments while this is happening...
     async fn apply_commands(
         &self,
         id: SedimentreeId,
         command_buffer: CommandBuffer,
-    ) -> Result<(), GatedStorageError<InnerStorage::Error, Store::Error>> {
+    ) -> Result<(), GatedStorageError<InnerStorage::Error, Cache::Error>> {
         // Replay commands
         // TODO: Do we fail fast or do every op and return a vec of errors?
         // Do we put failed commands back in the cache??
+
+        let mut commits = Vec::new();
+        let mut fragments = Vec::new();
+
         for command in command_buffer.commands {
             match command {
                 Command::SaveSedimentreeId => self
@@ -259,9 +288,10 @@ impl<
                     .map_err(|e| GatedStorageError::Storage(e))?,
                 Command::SaveLooseCommit(verified) => {
                     self.inner_storage
-                        .save_loose_commit(id, verified)
+                        .save_loose_commit(id, verified.clone())
                         .await
                         .map_err(|e| GatedStorageError::Storage(e))?;
+                    commits.push(verified);
                 }
                 Command::DeleteLooseCommit(commit_id) => {
                     self.inner_storage
@@ -274,11 +304,13 @@ impl<
                     .delete_loose_commits(id)
                     .await
                     .map_err(|e| GatedStorageError::Storage(e))?,
-                Command::SaveFragment(verified) => self
-                    .inner_storage
-                    .save_fragment(id, verified)
-                    .await
-                    .map_err(|e| GatedStorageError::Storage(e))?,
+                Command::SaveFragment(verified) => {
+                    self.inner_storage
+                        .save_fragment(id, verified.clone())
+                        .await
+                        .map_err(|e| GatedStorageError::Storage(e))?;
+                    fragments.push(verified);
+                }
                 Command::DeleteFragment(commit_id) => self
                     .inner_storage
                     .delete_fragment(id, commit_id)
@@ -289,44 +321,51 @@ impl<
                     .delete_fragments(id)
                     .await
                     .map_err(|e| GatedStorageError::Storage(e))?,
-                Command::SaveBatch(commits, fragments) => {
+                Command::SaveBatch(cmts, frags) => {
                     self.inner_storage
-                        .save_batch(id, commits, fragments)
+                        .save_batch(id, cmts.clone(), frags.clone())
                         .await
                         .map_err(|e| GatedStorageError::Storage(e))?;
+                    fragments.extend(frags);
+                    commits.extend(cmts);
                 }
             }
         }
 
-        // TODO: Potential bug here.
-        // We generally assume that the persistent store (self.store) has more or equal data to the underlying
-        // non-gated sedimentree storage.
-        // But if the program crashes RIGHT HERE, before we put, it might have less data!
-        // Therefore, dependencies might end up 404ing and we sync anyways. That should be... fine-ish? But it introduces
-        // lots of weird edge cases that ideally we wouldn't have to deal with.
-
-        // Similarly, someone might try a get operation RIGHT HERE before the store put happens... this is the more relevant case.
-        // Figure this one out!
-
-        self.store
-            .put_from_sedimentree_storage(id, self.inner_storage.clone())
+        // TODO (ask Brooke): Do we need to provide the WHOLE tree or just the new data?
+        // Also ask Brooke: If the MST is unreliable why must it be user-visible? It seems like we can just ask the storage
+        // "hey do you have an updated version?" every time we need a MST... (or check the hash)
+        match self
+            .minimized_store
+            .merge(
+                id,
+                Sedimentree::new(
+                    fragments
+                        .into_iter()
+                        .map(|f| f.into_full_parts().1)
+                        .collect(),
+                    commits.into_iter().map(|f| f.into_full_parts().1).collect(),
+                ),
+            )
             .await
-            .map_err(|e| GatedStorageError::Store(e))?;
+        {
+            Ok(()) => {}
+            // TODO: Do we need to propagate this?
+            Err(e) => tracing::error!("Minimized tree error: {e}"),
+        }
+
         Ok(())
     }
 
     /// Get the materialized version of the document, with some extra transiently cached data applied.
     /// Returns the heads before the application of the buffer.
-    /// For known clockuments, this should NOT be used to get the actual canonical document for deps resolution.
-    /// This is because the store might have more up-to-date data than we're actually expecting, and the resulting heads
-    /// could be too soon. This could then trigger a not-found error on newer dependencies if we use those latest heads.
-    async fn materialize_from_store_and_apply_buffer(
+    async fn materialize_and_apply_buffer(
         &self,
         id: SedimentreeId,
         command_buffer: &CommandBuffer,
-    ) -> Result<(Automerge, Heads), GatedStorageError<InnerStorage::Error, Store::Error>> {
+    ) -> Result<(Automerge, Heads), GatedStorageError<InnerStorage::Error, Cache::Error>> {
         let existing_doc = self
-            .store
+            .cache
             .materialize_document(id)
             .await
             .expect("Some sort of materialization error. TODO: handle this properly")
@@ -343,49 +382,49 @@ impl<
         Ok((existing_doc, heads_before))
     }
 
-    /// Slow version for root clockuments only.
-    async fn materialize_from_sedimentree_storage_and_apply_buffer(
-        &self,
-        id: SedimentreeId,
-        command_buffer: &CommandBuffer,
-    ) -> Result<(Automerge, Heads), GatedStorageError<InnerStorage::Error, Store::Error>> {
-        let mut blobs = Vec::new();
+    // TODO: this is unecessary but save the code for tests
+    // async fn materialize_from_sedimentree_storage_and_apply_buffer(
+    //     &self,
+    //     id: SedimentreeId,
+    //     command_buffer: &CommandBuffer,
+    // ) -> Result<(Automerge, Heads), GatedStorageError<InnerStorage::Error, Cache::Error>> {
+    //     let mut blobs = Vec::new();
 
-        for verified in self
-            .inner_storage
-            .load_loose_commits(id)
-            .await
-            .map_err(|e| GatedStorageError::Storage(e))?
-        {
-            blobs.push(verified.blob().clone());
-        }
+    //     for verified in self
+    //         .inner_storage
+    //         .load_loose_commits(id)
+    //         .await
+    //         .map_err(|e| GatedStorageError::Storage(e))?
+    //     {
+    //         blobs.push(verified.blob().clone());
+    //     }
 
-        for verified in self
-            .inner_storage
-            .load_fragments(id)
-            .await
-            .map_err(|e| GatedStorageError::Storage(e))?
-        {
-            blobs.push(verified.blob().clone());
-        }
+    //     for verified in self
+    //         .inner_storage
+    //         .load_fragments(id)
+    //         .await
+    //         .map_err(|e| GatedStorageError::Storage(e))?
+    //     {
+    //         blobs.push(verified.blob().clone());
+    //     }
 
-        let mut doc = Automerge::new();
+    //     let mut doc = Automerge::new();
 
-        // Apply the existing data
-        Self::apply_blobs(blobs, &mut doc)?;
+    //     // Apply the existing data
+    //     Self::apply_blobs(blobs, &mut doc)?;
 
-        let heads_before = doc.get_heads().into();
+    //     let heads_before = doc.get_heads().into();
 
-        // TODO: very very important; the data could change between the size check, apply, and here
-        // Apply the transient data
-        Self::apply_blobs(command_buffer.blobs(), &mut doc)?;
-        Ok((doc, heads_before))
-    }
+    //     // TODO: very very important; the data could change between the size check, apply, and here
+    //     // Apply the transient data
+    //     Self::apply_blobs(command_buffer.blobs(), &mut doc)?;
+    //     Ok((doc, heads_before))
+    // }
 
     pub fn apply_blobs(
         blobs: Vec<Blob>,
         doc: &mut Automerge,
-    ) -> Result<(), GatedStorageError<InnerStorage::Error, Store::Error>> {
+    ) -> Result<(), GatedStorageError<InnerStorage::Error, Cache::Error>> {
         let mut blobs = blobs;
         // Sort the blob by size, because Brooke told me to (I forgor why)
         blobs.sort_by(|a, b| b.contents().len().cmp(&a.contents().len()));
@@ -406,17 +445,18 @@ impl<
 impl<
     InnerStorage: Storage<Sendable> + Sync + Send + 'static,
     Identifier: ClockumentIdentifier,
-    Store: DocumentStore,
+    Cache: MaterializationCache,
     Syncer: DocumentSyncer,
     Resolver: DependencyResolver,
-> GatedStorage<InnerStorage, Identifier, Store, Syncer, Resolver>
+    MinimizedStore: MinimizedTreeStore<future_form::Sendable> + Send + Sync + 'static,
+> GatedStorage<InnerStorage, Identifier, Cache, Syncer, Resolver, MinimizedStore>
 {
     // TODO: Very very important. Some API to explicitly lock clockuments while this is happening...
     async fn try_op(
         &self,
         id: SedimentreeId,
         command: Command,
-    ) -> Result<(), GatedStorageError<InnerStorage::Error, Store::Error>> {
+    ) -> Result<(), GatedStorageError<InnerStorage::Error, Cache::Error>> {
         let command_buffer = CommandBuffer {
             commands: vec![command],
         };
@@ -443,10 +483,10 @@ impl<
                 let bytes = command_buffer.size()
                     + self
                         .inner
-                        .store
-                        .size_on_disk(id)
+                        .cache
+                        .size(id)
                         .await
-                        .map_err(|e| GatedStorageError::Store(e))?;
+                        .map_err(|e| GatedStorageError::Materialization(e))?;
                 if bytes > self.inner.clockument_identifier.size_limit() {
                     let mut clocks = self
                         .inner
@@ -468,7 +508,7 @@ impl<
             None => {
                 let (mut existing_doc, heads_before) = self
                     .inner
-                    .materialize_from_store_and_apply_buffer(id, &command_buffer)
+                    .materialize_and_apply_buffer(id, &command_buffer)
                     .await?;
 
                 // Use the user-provided ClockumentIdentifier to make a decision
@@ -535,10 +575,10 @@ impl<
         &self,
         id: SedimentreeId,
         command_buffer: CommandBuffer,
-    ) -> Result<(), GatedStorageError<InnerStorage::Error, Store::Error>> {
+    ) -> Result<(), GatedStorageError<InnerStorage::Error, Cache::Error>> {
         let (doc, heads_before) = self
             .inner
-            .materialize_from_sedimentree_storage_and_apply_buffer(id, &command_buffer)
+            .materialize_and_apply_buffer(id, &command_buffer)
             .await?;
 
         // If our heads didn't change, we don't have to do anything, actually. Just apply the buffer.
@@ -553,10 +593,6 @@ impl<
 
         Ok(())
     }
-
-    // TODO: Figure out how to request a sync externally -- boot-up, etc.
-    // We'll need to populate the local claims based on the current document state?
-    // Or maybe just do that based on the delta
 
     async fn enqueue_flush(
         &self,
@@ -627,10 +663,11 @@ impl<
                 claims
             };
 
+            // 2pc: Prepare phase
             let deps = reconcile_dependencies(
                 inner.syncer.clone(),
                 inner.dependency_resolver.clone(),
-                inner.store.clone(),
+                inner.cache.clone(),
                 doc,
                 heads_before,
                 Heads::from(heads_after.clone()),
@@ -671,6 +708,7 @@ impl<
             // that whenever we write data to the inner storage, we also write the data to the local AM storage.
             // The reverse is not true; users need to explicitly insert into Automerge storage first, then Subduction, for new data.
 
+            // 2pc: Commit phase
             match inner.apply_commands(id, commands).await {
                 Ok(()) => (),
                 // TODO: What do we actually want to do in case of error?
@@ -728,17 +766,17 @@ impl<
     ///
     /// It should NOT be called:
     /// - When we have local data to insert.
-    ///   Instead, just insert the data into persistent storage, call track_insert, and then Sedimentree storage.
+    ///   Instead, call track_insert, and then insert directly into Sedimentree storage with Subduction::store_.
     ///   The sync will be done automatically from the insertion.
     ///
     /// It will first sync all of the clockument dependencies with all peers, and then it will sync the clockument itself.
     pub async fn sync(
         &self,
         id: SedimentreeId,
-    ) -> Result<(), GatedStorageError<InnerStorage::Error, Store::Error>> {
+    ) -> Result<(), GatedStorageError<InnerStorage::Error, Cache::Error>> {
         let (doc, heads_before) = self
             .inner
-            .materialize_from_sedimentree_storage_and_apply_buffer(id, &Default::default())
+            .materialize_and_apply_buffer(id, &Default::default())
             .await?;
 
         // Even though our heads didn't change, enqueue a flush anyways. This will sync all current dependencies with everyone,
@@ -765,16 +803,17 @@ impl<
 }
 
 #[future_form(Sendable)]
-impl<Async, InnerStorage, Identifier, Materializer, Syncer, Resolver> Storage<Async>
-    for GatedStorage<InnerStorage, Identifier, Materializer, Syncer, Resolver>
+impl<Async, InnerStorage, Identifier, Materializer, Syncer, Resolver, MinimizedStore> Storage<Async>
+    for GatedStorage<InnerStorage, Identifier, Materializer, Syncer, Resolver, MinimizedStore>
 where
     Async: FutureForm,
     // I have NO idea how to use FutureForm correctly here
     InnerStorage: Storage<Async> + Send + Sync + 'static,
     Identifier: ClockumentIdentifier,
-    Materializer: DocumentStore,
+    Materializer: MaterializationCache,
     Syncer: DocumentSyncer,
     Resolver: DependencyResolver,
+    MinimizedStore: MinimizedTreeStore<Async> + Send + Sync + 'static,
 {
     type Error = GatedStorageError<InnerStorage::Error, Materializer::Error>;
 

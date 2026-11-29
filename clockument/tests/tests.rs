@@ -15,8 +15,9 @@ use automerge::{
 use autosurgeon::{Hydrate, Reconcile};
 use clockument::{
     coordinator::{Clockument, ClockumentCoordinator, ClockumentError, PersistenceId},
-    dependency::DependencyResolver,
+    dependency::{DependencyResolver, MaterializationCache},
     document_ref::DocumentRef,
+    gated_storage::{ClockumentIdentifier, GatedStorage},
     heads::Heads,
     persistence::{NegligenceDecision, PersistenceError, PersistenceTarget},
 };
@@ -25,6 +26,7 @@ use indextree::{Arena, NodeEdge};
 use rand::Rng;
 use rstest::{fixture, rstest};
 use sedimentree_core::id::SedimentreeId;
+use subduction_core::storage::memory::MemoryStorage;
 use thiserror::Error;
 use tokio::sync::{Barrier, Mutex, RwLock, broadcast, watch};
 use tokio_stream::wrappers::BroadcastStream;
@@ -44,21 +46,65 @@ enum FailureMode {
     Fail,
 }
 
+struct TestIdentifier {}
+
+impl ClockumentIdentifier for TestIdentifier {
+    fn size_limit(&self) -> usize {
+        99999usize
+    }
+
+    fn identify(
+        &self,
+        tx: &Transaction<'_>,
+    ) -> clockument::gated_storage::ClockumentIdentification {
+        todo!()
+    }
+}
+
+struct MaterializationStore {}
+
+#[async_trait]
+impl MaterializationCache for MaterializationStore {
+    async fn materialize_document(
+        &self,
+        id: SedimentreeId,
+    ) -> Result<Option<Arc<Automerge>>, Self::Error> {
+    }
+
+    /// One-way put from Sedimentree storage into the store.
+    /// Inserts the other way should be controlled from the user and use Subduction.insert().
+    /// This is called whenever data is inserted into the SedimentreeStorage, to ensure both versions remain in-sync.
+    /// This should only return once the put is actually complete (and has_heads will resolve true, etc.)
+    async fn put_from_sedimentree_storage<S: Storage<Sendable>>(
+        &self,
+        id: SedimentreeId,
+        storage: Arc<S>,
+    ) -> Result<(), Self::Error> {
+    }
+
+    async fn has_heads(&self, id: SedimentreeId, heads: &Heads) -> Result<bool, Self::Error> {}
+
+    async fn size(&self, id: SedimentreeId) -> Result<usize, Self::Error> {
+        Ok(0)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct TransientTarget {
     ping: Duration,
     data: Arc<RwLock<HashMap<SedimentreeId, Automerge>>>,
-    stuck: Arc<Mutex<HashSet<SedimentreeId>>>,
+    storage: GatedStorage<MemoryStorage, TestIdentifier>,
+    // stuck: Arc<Mutex<HashSet<SedimentreeId>>>,
 
-    heads_tx: broadcast::Sender<DocumentRef>,
+    // heads_tx: broadcast::Sender<DocumentRef>,
 
-    op_count: Arc<AtomicUsize>,
+    // op_count: Arc<AtomicUsize>,
 
-    stuck_tx: watch::Sender<()>,
+    // stuck_tx: watch::Sender<()>,
 
-    fail_put: Arc<std::sync::Mutex<FailureMode>>,
-    fail_get: Arc<std::sync::Mutex<FailureMode>>,
-    fail_has: Arc<std::sync::Mutex<FailureMode>>,
+    // fail_put: Arc<std::sync::Mutex<FailureMode>>,
+    // fail_get: Arc<std::sync::Mutex<FailureMode>>,
+    // fail_has: Arc<std::sync::Mutex<FailureMode>>,
 }
 
 impl TransientTarget {
