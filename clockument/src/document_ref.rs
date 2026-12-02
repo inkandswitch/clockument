@@ -90,4 +90,206 @@ impl Reconcile for DocumentRef {
     }
 }
 
-// TODO: tests, esp with autosurgeon
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use automerge::{Automerge, ChangeHash};
+    use std::collections::HashSet;
+
+    #[derive(Hydrate, Reconcile)]
+    struct List {
+        refs: Vec<DocumentRef>,
+    }
+
+    // bad version
+    #[derive(Reconcile)]
+    struct RawRef {
+        id: autosurgeon::bytes::ByteVec,
+        heads: Heads,
+    }
+
+    fn sid(n: u8) -> SedimentreeId {
+        SedimentreeId::from_bytes([n; 32])
+    }
+
+    fn heads(ns: &[u8]) -> Heads {
+        Heads::from(ns.iter().map(|n| ChangeHash([*n; 32])).collect::<Vec<_>>())
+    }
+
+    fn r(id: u8, hs: &[u8]) -> DocumentRef {
+        DocumentRef::new(sid(id), heads(hs))
+    }
+
+    fn list_doc(refs: Vec<DocumentRef>) -> Automerge {
+        let mut doc = Automerge::new();
+        let mut tx = doc.transaction();
+        autosurgeon::reconcile(&mut tx, List { refs }).unwrap();
+        tx.commit();
+        doc
+    }
+
+    fn read_list(doc: &Automerge) -> Vec<DocumentRef> {
+        autosurgeon::hydrate::<_, List>(doc).unwrap().refs
+    }
+
+    fn update_list(initial: Vec<DocumentRef>, next: Vec<DocumentRef>) -> Automerge {
+        let mut doc = list_doc(initial);
+        let mut tx = doc.transaction();
+        autosurgeon::reconcile(&mut tx, List { refs: next }).unwrap();
+        tx.commit();
+        doc
+    }
+
+    #[test]
+    fn accessors_return_constructor_arguments() {
+        let d = r(1, &[5, 6]);
+        assert_eq!(d.id(), sid(1));
+        assert_eq!(d.heads(), &heads(&[5, 6]));
+    }
+
+    #[test]
+    fn display_is_id_at_heads() {
+        let d = r(1, &[5, 6]);
+        assert_eq!(d.to_string(), format!("{}@{}", sid(1), heads(&[5, 6])));
+    }
+
+    #[test]
+    fn equality_and_hash_use_id_and_heads() {
+        assert_eq!(r(1, &[5, 6]), r(1, &[6, 5]));
+        assert_ne!(r(1, &[5]), r(2, &[5]));
+        assert_ne!(r(1, &[5]), r(1, &[6]));
+
+        let set: HashSet<_> = [r(1, &[5]), r(1, &[5]), r(1, &[6]), r(2, &[5])]
+            .into_iter()
+            .collect();
+        assert_eq!(set.len(), 3);
+    }
+
+    #[test]
+    fn roundtrips_standalone() {
+        let original = r(3, &[1, 2, 3]);
+        let mut doc = Automerge::new();
+        let mut tx = doc.transaction();
+        autosurgeon::reconcile(&mut tx, &original).unwrap();
+        tx.commit();
+        let back: DocumentRef = autosurgeon::hydrate(&doc).unwrap();
+        assert_eq!(back, original);
+    }
+
+    #[test]
+    fn roundtrips_in_a_list() {
+        let refs = vec![r(1, &[1]), r(2, &[2, 3]), r(3, &[])];
+        assert_eq!(read_list(&list_doc(refs.clone())), refs);
+    }
+
+    #[test]
+    fn roundtrips_empty_list() {
+        assert_eq!(read_list(&list_doc(Vec::new())), Vec::new());
+    }
+
+    #[test]
+    fn updating_a_refs_heads_keeps_its_identity() {
+        let before = vec![r(1, &[1]), r(2, &[2])];
+        let after = vec![r(1, &[1]), r(2, &[9, 10])];
+        assert_eq!(read_list(&update_list(before, after.clone())), after);
+    }
+
+    #[test]
+    fn list_edits_add_remove_and_reorder() {
+        let cases = [
+            (vec![r(1, &[1])], vec![r(1, &[1]), r(2, &[2])]), // add
+            (vec![r(1, &[1]), r(2, &[2])], vec![r(2, &[2])]), // remove first
+            (vec![r(1, &[1]), r(2, &[2])], vec![r(2, &[2]), r(1, &[1])]), // reorder
+            (vec![r(1, &[1])], vec![r(2, &[2])]),             // replace
+            (vec![r(1, &[1]), r(2, &[2])], Vec::new()),       // clear
+        ];
+        for (before, after) in cases {
+            assert_eq!(read_list(&update_list(before, after.clone())), after);
+        }
+    }
+
+    #[test]
+    fn key_is_the_document_id() {
+        let d = r(4, &[1]);
+        assert!(matches!(d.key(), LoadKey::Found(k) if k == sid(4)));
+    }
+
+    #[test]
+    fn hydrate_rejects_wrong_length_id() {
+        let mut doc = Automerge::new();
+        let mut tx = doc.transaction();
+        autosurgeon::reconcile(
+            &mut tx,
+            RawRef {
+                id: autosurgeon::bytes::ByteVec::from(vec![1u8, 2, 3]),
+                heads: heads(&[1]),
+            },
+        )
+        .unwrap();
+        tx.commit();
+        assert!(autosurgeon::hydrate::<_, DocumentRef>(&doc).is_err());
+    }
+
+    #[test]
+    fn hydrate_accepts_32_byte_id() {
+        let mut doc = Automerge::new();
+        let mut tx = doc.transaction();
+        autosurgeon::reconcile(
+            &mut tx,
+            RawRef {
+                id: autosurgeon::bytes::ByteVec::from(vec![7u8; 32]),
+                heads: heads(&[1]),
+            },
+        )
+        .unwrap();
+        tx.commit();
+        let d: DocumentRef = autosurgeon::hydrate(&doc).unwrap();
+        assert_eq!(d.id(), sid(7));
+    }
+
+    #[test]
+    fn concurrent_head_updates_to_different_refs_both_survive() {
+        let base = list_doc(vec![r(1, &[1]), r(2, &[2])]);
+        let mut a = base.fork();
+        let mut b = base.fork();
+        {
+            let mut tx = a.transaction();
+            autosurgeon::reconcile(
+                &mut tx,
+                List {
+                    refs: vec![r(1, &[10]), r(2, &[2])],
+                },
+            )
+            .unwrap();
+            tx.commit();
+        }
+        {
+            let mut tx = b.transaction();
+            autosurgeon::reconcile(
+                &mut tx,
+                List {
+                    refs: vec![r(1, &[1]), r(2, &[20])],
+                },
+            )
+            .unwrap();
+            tx.commit();
+        }
+        a.merge(&mut b).unwrap();
+        let merged = read_list(&a);
+        assert_eq!(
+            merged.len(),
+            2,
+            "identity keys should prevent duplicated entries"
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|d| d.id() == sid(1) && d.heads() == &heads(&[10]))
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|d| d.id() == sid(2) && d.heads() == &heads(&[20]))
+        );
+    }
+}

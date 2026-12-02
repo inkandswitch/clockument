@@ -7,7 +7,7 @@ use rstest::fixture;
 use sedimentree_core::id::SedimentreeId;
 use thiserror::Error;
 
-use crate::common::fixture::{DocumentData, Peer, StorageMode};
+use crate::common::fixture::{BasicPeer, DocumentData, StorageMode};
 
 pub fn generate_sedimentree_id() -> SedimentreeId {
     let mut id = [0u8; 32];
@@ -122,39 +122,39 @@ pub async fn setup_clockument(
     (root, docs)
 }
 
-pub type PeerSet = Vec<Arc<Peer>>;
+pub type PeerSet = Vec<Arc<BasicPeer>>;
 
 pub fn setup_peers(setup: NetworkSetup, max_search_depth: Option<usize>) -> PeerSet {
     match setup {
-        NetworkSetup::Local => vec![Peer::new(
+        NetworkSetup::Local => vec![BasicPeer::new(
             Duration::ZERO,
             StorageMode::Gated,
             max_search_depth,
         )],
         NetworkSetup::Server => vec![
-            Peer::new(Duration::ZERO, StorageMode::Gated, max_search_depth),
-            Peer::new(
+            BasicPeer::new(Duration::ZERO, StorageMode::Gated, max_search_depth),
+            BasicPeer::new(
                 Duration::from_millis(20),
                 StorageMode::NotGated,
                 max_search_depth,
             ),
         ],
         NetworkSetup::TwoPeers => vec![
-            Peer::new(Duration::ZERO, StorageMode::Gated, max_search_depth),
-            Peer::new(
+            BasicPeer::new(Duration::ZERO, StorageMode::Gated, max_search_depth),
+            BasicPeer::new(
                 Duration::from_millis(20),
                 StorageMode::Gated,
                 max_search_depth,
             ),
         ],
         NetworkSetup::ThreePeers => vec![
-            Peer::new(Duration::ZERO, StorageMode::Gated, max_search_depth),
-            Peer::new(
+            BasicPeer::new(Duration::ZERO, StorageMode::Gated, max_search_depth),
+            BasicPeer::new(
                 Duration::from_millis(20),
                 StorageMode::Gated,
                 max_search_depth,
             ),
-            Peer::new(
+            BasicPeer::new(
                 Duration::from_millis(20),
                 StorageMode::Gated,
                 max_search_depth,
@@ -190,24 +190,6 @@ pub async fn none_have(targets: &PeerSet, doc_ref: &DocumentRef) -> bool {
     true
 }
 
-pub async fn none_have_except(index: usize, targets: &PeerSet, doc_ref: &DocumentRef) -> bool {
-    let mut i = 0usize;
-    for t in targets {
-        if i == index {
-            if !t.has_heads(doc_ref).await {
-                return false;
-            }
-        } else {
-            if t.has_heads(doc_ref).await {
-                return false;
-            }
-            i += 1;
-        }
-    }
-
-    true
-}
-
 pub fn ref_of(doc: &Automerge, id: SedimentreeId) -> DocumentRef {
     DocumentRef::new(id, doc.get_heads().into())
 }
@@ -225,12 +207,12 @@ pub async fn quiessence_reached(peers: &PeerSet, timeout: u64) -> Result<(), Tes
     loop {
         let ops_before: Vec<usize> = peers.iter().map(|t| t.sync_count()).collect();
         tokio::time::sleep(Duration::from_millis(POLL_TIME)).await;
-        time -= POLL_TIME;
+        time = time.saturating_sub(POLL_TIME);
         let ops_after: Vec<usize> = peers.iter().map(|t| t.sync_count()).collect();
         if ops_before == ops_after {
             return Ok(());
         }
-        if time <= 0 {
+        if time == 0 {
             return Err(TestError::DidNotQuiesce);
         }
     }

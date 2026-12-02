@@ -15,8 +15,7 @@ use sedimentree_core::{
     sedimentree::Sedimentree,
 };
 use subduction_core::{
-    minimized_tree_store::MinimizedTreeStore, peer::id::PeerId, remote_heads::RemoteHeads,
-    storage::traits::Storage,
+    minimized_tree_store::MinimizedTreeStore, peer::id::PeerId, storage::traits::Storage,
 };
 use subduction_crypto::verified_meta::VerifiedMeta;
 use thiserror::Error;
@@ -64,15 +63,18 @@ pub trait DocumentSyncer: Send + Sync + 'static {
     async fn peers(&self) -> HashSet<PeerId>;
 }
 
+// TODO: ask Brooke about this -- what methods are changing here?
+// For now, we've disabled most of these, and only keeping the ones with "actual" data. That way we ensure
+// things like empty documents don't try and propagate their way through the network.
 enum Command {
-    SaveSedimentreeId,
-    DeleteSedimentreeId,
+    // SaveSedimentreeId,
+    // DeleteSedimentreeId,
     SaveLooseCommit(VerifiedMeta<LooseCommit>),
-    DeleteLooseCommit(CommitId),
-    DeleteLooseCommits,
+    // DeleteLooseCommit(CommitId),
+    // DeleteLooseCommits,
     SaveFragment(VerifiedMeta<Fragment>),
-    DeleteFragment(CommitId),
-    DeleteFragments,
+    // DeleteFragment(CommitId),
+    // DeleteFragments,
     SaveBatch(Vec<VerifiedMeta<LooseCommit>>, Vec<VerifiedMeta<Fragment>>),
 }
 
@@ -86,18 +88,18 @@ impl CommandBuffer {
         let mut size = 0usize;
         for command in &self.commands {
             match command {
-                Command::SaveSedimentreeId => {}
-                Command::DeleteSedimentreeId => {}
+                // Command::SaveSedimentreeId => {}
+                // Command::DeleteSedimentreeId => {}
                 Command::SaveLooseCommit(commit) => {
                     size += commit.blob().meta().size_bytes() as usize;
                 }
-                Command::DeleteLooseCommit(_) => {}
-                Command::DeleteLooseCommits => {}
+                // Command::DeleteLooseCommit(_) => {}
+                // Command::DeleteLooseCommits => {}
                 Command::SaveFragment(fragment) => {
                     size += fragment.blob().meta().size_bytes() as usize
                 }
-                Command::DeleteFragment(_) => {}
-                Command::DeleteFragments => {}
+                // Command::DeleteFragment(_) => {}
+                // Command::DeleteFragments => {}
                 Command::SaveBatch(commits, fragments) => {
                     for commit in commits {
                         size += commit.blob().meta().size_bytes() as usize;
@@ -115,14 +117,14 @@ impl CommandBuffer {
         let mut blobs = Vec::new();
         for command in &self.commands {
             match command {
-                Command::SaveSedimentreeId => {}
-                Command::DeleteSedimentreeId => {}
+                // Command::SaveSedimentreeId => {}
+                // Command::DeleteSedimentreeId => {}
                 Command::SaveLooseCommit(commit) => blobs.push(commit.blob().clone()),
-                Command::DeleteLooseCommit(_) => {}
-                Command::DeleteLooseCommits => {}
+                // Command::DeleteLooseCommit(_) => {}
+                // Command::DeleteLooseCommits => {}
                 Command::SaveFragment(fragment) => blobs.push(fragment.blob().clone()),
-                Command::DeleteFragment(_) => {}
-                Command::DeleteFragments => {}
+                // Command::DeleteFragment(_) => {}
+                // Command::DeleteFragments => {}
                 Command::SaveBatch(commits, fragments) => {
                     for commit in commits {
                         blobs.push(commit.blob().clone());
@@ -142,28 +144,25 @@ impl CommandBuffer {
 /// and prevents syncing Clockuments before their dependencies have synced.
 ///
 /// There are two places where a sync can be triggered:
-///     - User calls [Subduction::insert] to insert a clockument into Sedimentree storage, once it has been inserted
-///       into local Automerge storage. Note that ALL dependencies MUST be inserted into the [DocumentStore] first,
-///       before calling [Subduction::insert].
-///       
-///       (The reason for this restriction is that the [DocumentStore] is fast, but [GatedStorage] is slow, because it must run a sync
-///       before the data is "actually" available. The clockument will be held in the cache on insert, and will only be allowed to
-///       persist/sync once all deps have persisted/synced.)
+/// - User calls one of the [Subduction::store_*] methods to insert a clockument into Sedimentree storage. When this happens,
+///   it may be some time before the clockument data is actually persisted to disk, because it must go through a full
+///   dependency sync first. (TODO: We can prevent this by forcing local claims through storage, I think.)
+///   
+///   Before this happens, two things MUST be done by the user:
+///   + Call [Subduction::store_*] on ALL linked dependencies, no matter how deeply nested. All dependencies MUST be stored
+///     before their root clockument.
+///   + Call [GatedStorage::track_insert] on the new clockument ref.
+///   + Only then users can call [Subduction::store_*] on the clockument!
 ///
-///     - User calls [GatedStorage::request_sync] to sync a clockument and its dependency tree with ALL peers.
-///       This should be done when a new peer joins (and needs to be caught up with the local state), or when new heads
-///       are identified on a peer.
+/// - User calls [GatedStorage::sync] to sync a clockument and its dependency tree with ALL peers.
+///   This should be done when a new peer joins (and needs to be caught up with the local state), or when new heads
+///   are identified on a peer, or when booting up for the first time.
 ///
-///       If there's new clockument data incoming from a peer, it will be caught in the cache when sync() is called.
-///       All data will also be automatically put into [DocumentStore], eventually.
+///   If there's new clockument data incoming from a peer, it will be caught in the cache when sync() is called.
 ///
-/// In other words, users are in charge of two things:
-/// 1. Updating Subduction when the Automerge store ([DocumentStore]) changes
-/// 2. Requesting a sync through [GatedStorage] when there might be new data available remotely, or to catchup a new peer
-///
-/// While using [GatedStorage], users should NEVER directly call [Subduction::sync] on a clockument (or really, any document,
-/// unless there's no possible way it could be a clockument). Instead, call [GatedStorage::request_sync]. The reason is, all dependencies
-/// may not be uploaded to the peer yet.
+///   Users must NEVER call [Subduction::sync] methods on a clockument manually. They should ONLY use [GatedStorage::sync].
+///   The reason is twofold: dependencies may not be uploaded to the peer yet, even though local data is inserted.
+///   Similarly, we won't be able to recover from errors correctly.
 ///
 #[derive(Debug)]
 pub struct GatedStorage<
@@ -318,16 +317,16 @@ impl<
 
         for command in command_buffer.commands {
             match command {
-                Command::SaveSedimentreeId => self
-                    .inner_storage
-                    .save_sedimentree_id(id)
-                    .await
-                    .map_err(|e| GatedStorageError::Storage(e))?,
-                Command::DeleteSedimentreeId => self
-                    .inner_storage
-                    .delete_sedimentree_id(id)
-                    .await
-                    .map_err(|e| GatedStorageError::Storage(e))?,
+                // Command::SaveSedimentreeId => self
+                //     .inner_storage
+                //     .save_sedimentree_id(id)
+                //     .await
+                //     .map_err(|e| GatedStorageError::Storage(e))?,
+                // Command::DeleteSedimentreeId => self
+                //     .inner_storage
+                //     .delete_sedimentree_id(id)
+                //     .await
+                //     .map_err(|e| GatedStorageError::Storage(e))?,
                 Command::SaveLooseCommit(verified) => {
                     self.inner_storage
                         .save_loose_commit(id, verified.clone())
@@ -335,17 +334,17 @@ impl<
                         .map_err(|e| GatedStorageError::Storage(e))?;
                     commits.push(verified);
                 }
-                Command::DeleteLooseCommit(commit_id) => {
-                    self.inner_storage
-                        .delete_loose_commit(id, commit_id)
-                        .await
-                        .map_err(|e| GatedStorageError::Storage(e))?;
-                }
-                Command::DeleteLooseCommits => self
-                    .inner_storage
-                    .delete_loose_commits(id)
-                    .await
-                    .map_err(|e| GatedStorageError::Storage(e))?,
+                // Command::DeleteLooseCommit(commit_id) => {
+                //     self.inner_storage
+                //         .delete_loose_commit(id, commit_id)
+                //         .await
+                //         .map_err(|e| GatedStorageError::Storage(e))?;
+                // }
+                // Command::DeleteLooseCommits => self
+                //     .inner_storage
+                //     .delete_loose_commits(id)
+                //     .await
+                //     .map_err(|e| GatedStorageError::Storage(e))?,
                 Command::SaveFragment(verified) => {
                     self.inner_storage
                         .save_fragment(id, verified.clone())
@@ -353,16 +352,16 @@ impl<
                         .map_err(|e| GatedStorageError::Storage(e))?;
                     fragments.push(verified);
                 }
-                Command::DeleteFragment(commit_id) => self
-                    .inner_storage
-                    .delete_fragment(id, commit_id)
-                    .await
-                    .map_err(|e| GatedStorageError::Storage(e))?,
-                Command::DeleteFragments => self
-                    .inner_storage
-                    .delete_fragments(id)
-                    .await
-                    .map_err(|e| GatedStorageError::Storage(e))?,
+                // Command::DeleteFragment(commit_id) => self
+                //     .inner_storage
+                //     .delete_fragment(id, commit_id)
+                //     .await
+                //     .map_err(|e| GatedStorageError::Storage(e))?,
+                // Command::DeleteFragments => self
+                //     .inner_storage
+                //     .delete_fragments(id)
+                //     .await
+                //     .map_err(|e| GatedStorageError::Storage(e))?,
                 Command::SaveBatch(cmts, frags) => {
                     self.inner_storage
                         .save_batch(id, cmts.clone(), frags.clone())
@@ -551,7 +550,7 @@ impl<
             // Our size check passed, and the cache missed, so do the slow clockument identification.
             // We only ever have to do this once.
             None => {
-                let (mut existing_doc, heads_before) = self
+                let (mut existing_doc, _heads_before) = self
                     .inner
                     .materialize_and_apply_buffer(id, &command_buffer)
                     .await?;
@@ -709,7 +708,7 @@ impl<
             )
             .await;
 
-            for (dep, result) in deps.dependencies {
+            for (_dep, result) in deps.dependencies {
                 match result {
                     Ok(val) => match val {
                         DependencyResolution::Resolved => {}
@@ -867,8 +866,11 @@ where
         sedimentree_id: SedimentreeId,
     ) -> Async::Future<'_, Result<(), Self::Error>> {
         Async::from_future(async move {
-            self.try_op(sedimentree_id, Command::SaveSedimentreeId)
+            self.inner
+                .inner_storage
+                .save_sedimentree_id(sedimentree_id)
                 .await
+                .map_err(|e| GatedStorageError::Storage(e))
         })
     }
 
@@ -878,8 +880,11 @@ where
         sedimentree_id: SedimentreeId,
     ) -> Async::Future<'_, Result<(), Self::Error>> {
         Async::from_future(async move {
-            self.try_op(sedimentree_id, Command::DeleteSedimentreeId)
+            self.inner
+                .inner_storage
+                .delete_sedimentree_id(sedimentree_id)
                 .await
+                .map_err(|e| GatedStorageError::Storage(e))
         })
     }
 
@@ -1074,8 +1079,11 @@ where
         fragment_head: CommitId,
     ) -> Async::Future<'_, Result<(), Self::Error>> {
         Async::from_future(async move {
-            self.try_op(sedimentree_id, Command::DeleteFragment(fragment_head))
+            self.inner
+                .inner_storage
+                .delete_fragment(sedimentree_id, fragment_head)
                 .await
+                .map_err(|e| GatedStorageError::Storage(e))
         })
     }
 
@@ -1083,9 +1091,13 @@ where
         &self,
         sedimentree_id: SedimentreeId,
     ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(
-            async move { self.try_op(sedimentree_id, Command::DeleteFragments).await },
-        )
+        Async::from_future(async move {
+            self.inner
+                .inner_storage
+                .delete_fragments(sedimentree_id)
+                .await
+                .map_err(|e| GatedStorageError::Storage(e))
+        })
     }
 
     fn save_batch(

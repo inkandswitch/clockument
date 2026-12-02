@@ -10,7 +10,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use automerge::{Automerge, Prop, ReadDoc, transaction::Transaction};
+use automerge::{Automerge, transaction::Transaction};
 use autosurgeon::{Hydrate, Reconcile};
 use clockument::{
     dependency::{DependencyResolver, MaterializationCache},
@@ -19,7 +19,6 @@ use clockument::{
     heads::Heads,
 };
 use future_form::Sendable;
-use futures::future::BoxFuture;
 use sedimentree_core::{
     blob::{Blob, verified::VerifiedBlobMeta},
     depth::CountLeadingZeroBytes,
@@ -31,7 +30,6 @@ use sedimentree_core::{
 use subduction_core::{
     minimized_tree_store::memory::MemoryMinimizedTreeStore,
     peer::id::PeerId,
-    remote_heads::RemoteHeads,
     storage::{
         memory::{MemoryStorage, MemoryStorageError},
         traits::Storage,
@@ -149,13 +147,15 @@ impl MaterializationCache for TestMaterializationCache {
 
 #[derive(Debug)]
 pub struct TestSyncer {
-    peer: OnceLock<Arc<Peer>>,
+    peer: OnceLock<Arc<BasicPeer>>,
 }
 
 #[derive(Error, Debug)]
 pub enum TestSyncerError {
     #[error("no such peer")]
     NoSuchPeer,
+    #[error("sync of this document with this peer is blocked (simulated failure)")]
+    Blocked,
 }
 
 #[async_trait]
@@ -168,6 +168,9 @@ impl DocumentSyncer for TestSyncer {
             peers.get(&peer).cloned()
         };
         if let Some(p) = peer {
+            if this_peer.link_blocked(&p, id) {
+                return Err(TestSyncerError::Blocked);
+            }
             this_peer.sync(p.clone(), id).await;
             let commits = p.storage.load_loose_commits(id).await.unwrap();
             let frags = p.storage.load_fragments(id).await.unwrap();
@@ -347,19 +350,22 @@ impl DynStorage for MemoryDynStorage {
     }
 }
 
-pub struct Peer {
+pub struct BasicPeer {
     // this is AWFUL but it's just for tests so who cares
     pub storage: Arc<dyn DynStorage>,
     pub cache: Arc<TestMaterializationCache>,
     gated_storage: Option<Arc<GatedDynStorage>>,
-    peers: Arc<std::sync::Mutex<HashMap<PeerId, Arc<Peer>>>>,
+    peers: Arc<std::sync::Mutex<HashMap<PeerId, Arc<BasicPeer>>>>,
     ping: Duration,
     last_peer_id: AtomicUsize,
     sync_count: AtomicUsize,
+    raw_storage: MemoryStorage,
+    /// (address of other peer, document) pairs where sync should fail
+    blocked: std::sync::Mutex<HashSet<(usize, SedimentreeId)>>,
 }
 
-impl fmt::Debug for Peer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
+impl fmt::Debug for BasicPeer {
+    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
         Ok(())
     }
 }
@@ -369,7 +375,7 @@ pub enum StorageMode {
     NotGated,
 }
 
-impl Peer {
+impl BasicPeer {
     pub fn new(ping: Duration, mode: StorageMode, max_search_depth: Option<usize>) -> Arc<Self> {
         match mode {
             StorageMode::Gated => {
@@ -381,6 +387,7 @@ impl Peer {
                 let cache = Arc::new(TestMaterializationCache {
                     storage: (*inner_storage).clone(),
                 });
+                let raw = (*inner_storage).clone();
                 let dyn_storage = Arc::new(GatedDynStorage::new(
                     syncer.clone(),
                     cache.clone(),
@@ -395,6 +402,8 @@ impl Peer {
                     peers: Default::default(),
                     last_peer_id: Default::default(),
                     sync_count: Default::default(),
+                    raw_storage: raw,
+                    blocked: Default::default(),
                 });
                 syncer.peer.set(this.clone()).expect("didn't work");
                 this
@@ -404,6 +413,7 @@ impl Peer {
                 let cache = Arc::new(TestMaterializationCache {
                     storage: storage.storage.clone(),
                 });
+                let raw = storage.storage.clone();
                 Arc::new(Self {
                     storage,
                     cache,
@@ -412,6 +422,8 @@ impl Peer {
                     peers: Default::default(),
                     last_peer_id: Default::default(),
                     sync_count: Default::default(),
+                    raw_storage: raw,
+                    blocked: Default::default(),
                 })
             }
         }
@@ -431,7 +443,7 @@ impl Peer {
         peer_b.remove_connection(peer_a);
     }
 
-    fn insert_connection(&self, other: Arc<Peer>) {
+    fn insert_connection(&self, other: Arc<BasicPeer>) {
         let id = self.last_peer_id.fetch_add(1usize, Ordering::Relaxed);
         let mut peers = self.peers.lock().unwrap();
         let mut id_bytes = Vec::from(id.to_le_bytes());
@@ -443,7 +455,7 @@ impl Peer {
         // todo: should we do a catchup here? or in the test?
     }
 
-    fn remove_connection(&self, other: Arc<Peer>) {
+    fn remove_connection(&self, other: Arc<BasicPeer>) {
         let mut peers = self.peers.lock().unwrap();
 
         let peer_id = peers
@@ -486,6 +498,9 @@ impl Peer {
     /// This had better be triggered from something in gated storage! (through DocumentSyncer)
     // TOOD (ask brooke?): Does this even work?
     async fn sync_from(&self, other: Arc<Self>, id: SedimentreeId) -> bool {
+        if self.link_blocked(&other, id) {
+            return false;
+        }
         self.sync_count.fetch_add(1, Ordering::Relaxed);
         let other_commits = other
             .storage
@@ -564,6 +579,29 @@ impl Peer {
         return true;
     }
 
+    /// Simulate a broken link: syncing document `id` between `self` and `other` fails in both directions.
+    /// Other documents, and other peers, are unaffected.
+    pub fn block_doc_with(&self, other: &Arc<BasicPeer>, id: SedimentreeId) {
+        self.blocked
+            .lock()
+            .unwrap()
+            .insert((Arc::as_ptr(other) as usize, id));
+    }
+
+    fn link_blocked(&self, other: &BasicPeer, id: SedimentreeId) -> bool {
+        let mine = self
+            .blocked
+            .lock()
+            .unwrap()
+            .contains(&(other as *const BasicPeer as usize, id));
+        let theirs = other
+            .blocked
+            .lock()
+            .unwrap()
+            .contains(&(self as *const BasicPeer as usize, id));
+        mine || theirs
+    }
+
     pub fn sync_count(&self) -> usize {
         self.sync_count.load(Ordering::Relaxed)
     }
@@ -582,6 +620,25 @@ impl Peer {
     }
 
     pub async fn store_doc(&self, doc: Automerge, id: SedimentreeId) {
+        let verified = Self::seal_fragments(doc, id).await;
+        // todo: do we need to somehow handle loose commits?
+        // todo (ask brooke): does this even work?
+        // todo (ask brooke): do we ever need to call save_sedimentree_id
+        self.storage
+            .save_batch(id, Vec::new(), verified)
+            .await
+            .expect("storage error");
+    }
+
+    // bypass gated storage
+    pub async fn store_doc_ungated(&self, doc: Automerge, id: SedimentreeId) {
+        let verified = Self::seal_fragments(doc, id).await;
+        Storage::<Sendable>::save_batch(&self.raw_storage, id, Vec::new(), verified)
+            .await
+            .expect("storage error");
+    }
+
+    async fn seal_fragments(doc: Automerge, id: SedimentreeId) -> Vec<VerifiedMeta<Fragment>> {
         let frags = doc.fragments(..);
         let bundle = doc.bundle_fragments(frags.clone());
         let mut verified = Vec::new();
@@ -612,12 +669,6 @@ impl Peer {
             .expect("signing error");
             verified.push(verified_meta);
         }
-        // todo: do we need to somehow handle loose commits?
-        // todo (ask brooke): does this even work?
-        // todo (ask brooke): do we ever need to call save_sedimentree_id
-        self.storage
-            .save_batch(id, Vec::new(), verified)
-            .await
-            .expect("storage error");
+        verified
     }
 }

@@ -9,10 +9,9 @@ use crate::{
 };
 use async_trait::async_trait;
 use automerge::{PatchLog, transaction::Transaction};
-use future_form::Sendable;
 use sedimentree_core::id::SedimentreeId;
 use std::fmt::Debug;
-use subduction_core::{peer::id::PeerId, storage::traits::Storage};
+use subduction_core::peer::id::PeerId;
 use thiserror::Error;
 use tokio::task::JoinSet;
 
@@ -172,7 +171,7 @@ pub async fn reconcile_dependencies<
 
                 // track the succeeded peers
                 if let Some(s) = &mut successful_peers {
-                    s.extend(success);
+                    successful_peers = Some(s.intersection(&success).cloned().collect());
                 } else {
                     successful_peers = Some(success);
                 }
@@ -297,7 +296,7 @@ async fn reconcile_dependency<
                     }
                 }
 
-                Err(e) => {
+                Err(_e) => {
                     // TODO: track/log the error
                     errored_peers.insert(peer);
                 }
@@ -354,7 +353,7 @@ async fn reconcile_dependency<
     }
 
     // If we're beyond a certain level, avoid materializing the document; pretend it has zero dependencies
-    if resolver.max_search_depth().is_some_and(|d| d < depth) {
+    if resolver.max_search_depth().is_some_and(|d| d <= depth) {
         return Ok((
             Reconciliation::Resolved {
                 dependencies: Default::default(),
@@ -439,7 +438,7 @@ async fn get_dependencies<Resolver: DependencyResolver>(
                 .0
                 .entry(dep.id())
                 .or_insert((Heads::default(), Heads::default()));
-            entry.1 = dep.heads().clone();
+            entry.0 = dep.heads().clone();
         }
     }
     depmap

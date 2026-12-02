@@ -1,4 +1,3 @@
-use core::net;
 use std::{collections::HashMap, error::Error, sync::Arc};
 
 use automerge::Automerge;
@@ -7,14 +6,13 @@ use rstest::rstest;
 use sedimentree_core::id::SedimentreeId;
 
 use crate::common::{
-    fixture::{DocumentData, Peer},
+    fixture::{BasicPeer, DocumentData},
     utils::{
         ClockumentConfig, NetworkSetup, PeerSet, all_have, all_have_all, generate_sedimentree_id,
         make_doc, none_have, setup_clockument, setup_peers, tracing,
     },
 };
 
-use crate::common::utils::none_have_except;
 use crate::common::utils::{quiessence_reached, ref_of};
 
 mod common;
@@ -27,7 +25,7 @@ type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 async fn connect_all(peers: &PeerSet) {
     for i in 0..peers.len() {
         for j in (i + 1)..peers.len() {
-            Peer::connect(peers[i].clone(), peers[j].clone()).await;
+            BasicPeer::connect(peers[i].clone(), peers[j].clone()).await;
         }
     }
 }
@@ -39,7 +37,7 @@ fn root_of(docs: &Docs, root: SedimentreeId) -> Automerge {
         .expect("root should be in the docs")
 }
 
-async fn insert_dependencies(peer: &Peer, root: SedimentreeId, docs: &Docs) {
+async fn insert_dependencies(peer: &BasicPeer, root: SedimentreeId, docs: &Docs) {
     for (id, doc) in docs {
         if *id != root {
             peer.store_doc(doc.clone(), *id).await;
@@ -47,7 +45,7 @@ async fn insert_dependencies(peer: &Peer, root: SedimentreeId, docs: &Docs) {
     }
 }
 
-async fn insert_all(peer: &Peer, docs: &Docs) {
+async fn insert_all(peer: &BasicPeer, docs: &Docs) {
     for (id, doc) in docs {
         peer.store_doc(doc.clone(), *id).await;
     }
@@ -59,7 +57,7 @@ async fn check_synced(peers: &PeerSet, docs: &Docs) {
 }
 
 async fn get_doc(
-    peer: &Peer,
+    peer: &BasicPeer,
     id: SedimentreeId,
 ) -> Result<Arc<Automerge>, Box<dyn Error + Send + Sync>> {
     Ok(peer
@@ -104,7 +102,19 @@ fn add_dependency(doc: &Automerge, dep: DocumentRef) -> Automerge {
     doc
 }
 
-// Tests
+fn replace_dependency(doc: &Automerge, dep: DocumentRef) -> Automerge {
+    let mut doc = doc.fork();
+    let mut tx = doc.transaction();
+    let mut data: DocumentData = autosurgeon::hydrate(&tx).expect("hydrate failure");
+    for d in data.deps.iter_mut() {
+        if d.id() == dep.id() {
+            *d = dep.clone();
+        }
+    }
+    autosurgeon::reconcile(&mut tx, data).expect("reconcile failure");
+    tx.commit();
+    doc
+}
 
 // Start with a simple test -- we just want to make sure that a no-dependency clockument is passed through and synced, always.
 #[tokio::test(flavor = "multi_thread")]
@@ -623,7 +633,7 @@ async fn newly_connected_peer_catches_up(
     }
 
     for peer in &set {
-        Peer::connect(peer.clone(), new_peer.clone()).await;
+        BasicPeer::connect(peer.clone(), new_peer.clone()).await;
     }
     set.push(new_peer.clone());
 
@@ -671,7 +681,7 @@ async fn reconnected_peer_catches_up(
     // Disconnect
     let recon_peer = set.pop().unwrap();
     for peer in &set {
-        Peer::disconnect(peer.clone(), recon_peer.clone()).await;
+        BasicPeer::disconnect(peer.clone(), recon_peer.clone()).await;
     }
 
     // Touch some data
@@ -693,7 +703,7 @@ async fn reconnected_peer_catches_up(
 
     // Reconnect
     for peer in &set {
-        Peer::connect(peer.clone(), recon_peer.clone()).await;
+        BasicPeer::connect(peer.clone(), recon_peer.clone()).await;
     }
     set.push(recon_peer.clone());
 
@@ -803,7 +813,7 @@ async fn disconnected_peer_receives_no_further_writes(_tracing: ()) -> TestResul
     connect_all(&set).await;
     let (_root, docs) = setup_clockument(ClockumentConfig::ShallowNested { dependencies: 5 }).await;
 
-    Peer::disconnect(set[0].clone(), set[1].clone()).await;
+    BasicPeer::disconnect(set[0].clone(), set[1].clone()).await;
 
     insert_all(&set[0], &docs).await;
     quiessence_reached(&set, 20000).await?;
@@ -818,10 +828,229 @@ async fn disconnected_peer_receives_no_further_writes(_tracing: ()) -> TestResul
     Ok(())
 }
 
-// TODO: Test multiple root clockuments and their networks (probably testcase it on earlier tests)
+// Two clockuments share a dependency. Neither may persist until the dependency is there, and once it is,
+// a root that is *also* missing something else must not be dragged in (or hold back) the healthy one.
+#[tokio::test(flavor = "multi_thread")]
+#[rstest]
+async fn failing_root_does_not_affect_other_root_sharing_a_dependency(_tracing: ()) -> TestResult {
+    let set = setup_peers(NetworkSetup::Local, None);
 
-// TODO: Test that a dependency which fails to sync to a peer (as opposed to being missing) cancels the insert for that peer (and only that peer)
+    let shared_doc = make_doc(false, Vec::new());
+    let shared_id = generate_sedimentree_id();
+    let shared = ref_of(&shared_doc, shared_id);
+    let never_stored = ref_of(&make_doc(false, Vec::new()), generate_sedimentree_id());
 
-// TODO: Test max_search_depth.
+    let healthy_doc = make_doc(true, vec![shared.clone()]);
+    let healthy_id = generate_sedimentree_id();
+    let healthy = ref_of(&healthy_doc, healthy_id);
+    let broken_doc = make_doc(true, vec![shared.clone(), never_stored]);
+    let broken_id = generate_sedimentree_id();
+    let broken = ref_of(&broken_doc, broken_id);
 
-// TODO: Test booting up -- creating a GatedStorage when there's already docs in SedimentreeStorage, make sure they can be synced.
+    set[0].store_doc(healthy_doc.clone(), healthy_id).await;
+    set[0].store_doc(broken_doc.clone(), broken_id).await;
+    quiessence_reached(&set, 20000).await?;
+    assert!(none_have(&set, &healthy).await);
+    assert!(none_have(&set, &broken).await);
+
+    set[0].store_doc(shared_doc, shared_id).await;
+    set[0].store_doc(healthy_doc, healthy_id).await;
+    set[0].store_doc(broken_doc, broken_id).await;
+    quiessence_reached(&set, 20000).await?;
+
+    assert!(
+        set[0].has_heads(&healthy).await,
+        "healthy root should persist once the shared dependency exists"
+    );
+    assert!(
+        !set[0].has_heads(&broken).await,
+        "root with another missing dependency must not persist"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[rstest]
+async fn updated_root_waits_for_new_dependency_heads(_tracing: ()) -> TestResult {
+    let set = setup_peers(NetworkSetup::Local, None);
+
+    let dep_id = generate_sedimentree_id();
+    let dep_doc_1 = make_doc(false, Vec::new());
+    let dep_doc_2 = bump(&dep_doc_1);
+    let dep_1 = ref_of(&dep_doc_1, dep_id);
+    let dep_2 = ref_of(&dep_doc_2, dep_id);
+
+    // v1 pins dep@1; v2 (a descendant of v1) pins dep@2.
+    let root_id = generate_sedimentree_id();
+    let root_doc_1 = make_doc(true, vec![dep_1.clone()]);
+    let root_doc_2 = replace_dependency(&root_doc_1, dep_2.clone());
+    let root_1 = ref_of(&root_doc_1, root_id);
+    let root_2 = ref_of(&root_doc_2, root_id);
+
+    // v1 persists normally: its dependency is present.
+    set[0].store_doc(dep_doc_1, dep_id).await;
+    set[0].store_doc(root_doc_1, root_id).await;
+    quiessence_reached(&set, 20000).await?;
+    assert!(set[0].has_heads(&root_1).await, "v1 should have persisted");
+
+    // v2 arrives (unclaimed, like data from a peer) but dep@2 is nowhere to be found.
+    set[0].store_doc(root_doc_2.clone(), root_id).await;
+    quiessence_reached(&set, 20000).await?;
+    assert!(!set[0].has_heads(&dep_2).await);
+    assert!(
+        !set[0].has_heads(&root_2).await,
+        "BUG: v2 persisted although the dependency heads it pins (dep@2) do not exist; \
+         get_dependencies replaced them with the previous version's heads"
+    );
+
+    // Once the dependency arrives, v2 may go through.
+    set[0].store_doc(dep_doc_2, dep_id).await;
+    set[0].store_doc(root_doc_2, root_id).await;
+    quiessence_reached(&set, 20000).await?;
+    assert!(set[0].has_heads(&root_2).await);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[rstest]
+#[case(None, 1, false)]
+#[case(None, 3, false)]
+#[case(Some(1), 2, false)]
+#[case(Some(0), 2, true)]
+#[case(Some(1), 3, true)]
+async fn max_search_depth_limits_inspection(
+    _tracing: (),
+    #[case] max_depth: Option<usize>,
+    #[case] chain_len: usize,
+    #[case] root_should_persist: bool,
+) -> TestResult {
+    let set = setup_peers(NetworkSetup::Local, max_depth);
+
+    let mut next = ref_of(&make_doc(false, Vec::new()), generate_sedimentree_id());
+    for _ in 0..(chain_len - 1) {
+        let doc = make_doc(false, vec![next.clone()]);
+        let id = generate_sedimentree_id();
+        next = ref_of(&doc, id);
+        set[0].store_doc(doc, id).await;
+    }
+
+    let root_id = generate_sedimentree_id();
+    let root_doc = make_doc(true, vec![next]);
+    let root = ref_of(&root_doc, root_id);
+    set[0].store_doc(root_doc, root_id).await;
+    quiessence_reached(&set, 20000).await?;
+
+    assert_eq!(
+        set[0].has_heads(&root).await,
+        root_should_persist,
+        "max_search_depth={max_depth:?}, chain_len={chain_len}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[rstest]
+async fn dependency_sync_failure_withholds_root_from_that_peer_only(_tracing: ()) -> TestResult {
+    let set = setup_peers(NetworkSetup::ThreePeers, None);
+    connect_all(&set).await;
+    let (root, docs) = setup_clockument(ClockumentConfig::ShallowNested { dependencies: 1 }).await;
+    let dep_id = docs[0].0;
+    let dep_ref = ref_of(&docs[0].1, dep_id);
+    let root_ref = ref_of(&root_of(&docs, root), root);
+
+    // Peer 1 can't be reached for the dependency, from either of the other peers.
+    set[0].block_doc_with(&set[1], dep_id);
+    set[2].block_doc_with(&set[1], dep_id);
+
+    insert_dependencies(&set[0], root, &docs).await;
+    quiessence_reached(&set, 20000).await?;
+
+    set[0].track_insert(&root_ref).await;
+    set[0].store_doc(root_of(&docs, root), root).await;
+    quiessence_reached(&set, 20000).await?;
+
+    assert!(
+        set[0].has_heads(&root_ref).await,
+        "origin lost its own root"
+    );
+    assert!(set[2].has_heads(&dep_ref).await);
+    assert!(
+        set[2].has_heads(&root_ref).await,
+        "the healthy peer should still have received the root"
+    );
+    assert!(!set[1].has_heads(&dep_ref).await);
+    assert!(
+        !set[1].has_heads(&root_ref).await,
+        "the root must not reach a peer that could not receive its dependency"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[rstest]
+async fn root_is_not_uploaded_to_peer_that_failed_any_dependency(_tracing: ()) -> TestResult {
+    let set = setup_peers(NetworkSetup::Server, None);
+    connect_all(&set).await;
+    let (root, docs) = setup_clockument(ClockumentConfig::ShallowNested { dependencies: 2 }).await;
+    let blocked_id = docs[0].0;
+    let blocked_ref = ref_of(&docs[0].1, blocked_id);
+    let ok_ref = ref_of(&docs[1].1, docs[1].0);
+    let root_ref = ref_of(&root_of(&docs, root), root);
+
+    set[0].block_doc_with(&set[1], blocked_id);
+
+    insert_dependencies(&set[0], root, &docs).await;
+    quiessence_reached(&set, 20000).await?;
+    assert!(
+        set[1].has_heads(&ok_ref).await,
+        "unblocked dep should reach the server"
+    );
+    assert!(
+        !set[1].has_heads(&blocked_ref).await,
+        "blocked dep must not reach the server"
+    );
+
+    set[0].track_insert(&root_ref).await;
+    set[0].store_doc(root_of(&docs, root), root).await;
+    quiessence_reached(&set, 20000).await?;
+
+    assert!(set[0].has_heads(&root_ref).await);
+    assert!(
+        !set[1].has_heads(&root_ref).await,
+        "root was uploaded to a peer that failed to sync one of its dependencies"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[rstest]
+#[case(ClockumentConfig::RootOnly)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 })]
+#[case(ClockumentConfig::DeeplyNested { levels: 3, branching_factor: 2 })]
+async fn preexisting_storage_can_be_synced_after_boot(
+    _tracing: (),
+    #[case] config: ClockumentConfig,
+) -> TestResult {
+    let set = setup_peers(NetworkSetup::TwoPeers, None);
+    connect_all(&set).await;
+    let (root, docs) = setup_clockument(config).await;
+
+    for (id, doc) in &docs {
+        set[0].store_doc_ungated(doc.clone(), *id).await;
+    }
+    quiessence_reached(&set, 20000).await?;
+
+    // Visible locally, but GatedStorage never saw an insert, so nothing was shared.
+    check_synced(&vec![set[0].clone()], &docs).await;
+    for (id, doc) in &docs {
+        assert!(!set[1].has_heads(&ref_of(doc, *id)).await);
+    }
+
+    set[0].request_sync(root).await;
+    quiessence_reached(&set, 40000).await?;
+
+    check_synced(&set, &docs).await;
+    Ok(())
+}
+
+// TODO: Test size limit
