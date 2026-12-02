@@ -1,12 +1,13 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     convert::Infallible,
     sync::Arc,
 };
 
 use async_trait::async_trait;
 use automerge::{Automerge, AutomergeError, transaction::Transaction};
-use future_form::{FutureForm, Sendable, future_form};
+use future_form::{FutureForm, Sendable};
+use futures::future::BoxFuture;
 use sedimentree_core::{
     blob::Blob,
     fragment::Fragment,
@@ -63,7 +64,6 @@ pub trait DocumentSyncer: Send + Sync + 'static {
     async fn peers(&self) -> HashSet<PeerId>;
 }
 
-// TODO: ask Brooke about this -- what methods are changing here?
 // For now, we've disabled most of these, and only keeping the ones with "actual" data. That way we ensure
 // things like empty documents don't try and propagate their way through the network.
 enum Command {
@@ -182,6 +182,22 @@ impl<
     Cache: MaterializationCache,
     Syncer: DocumentSyncer,
     Resolver: DependencyResolver,
+    MinimizedStore: MinimizedTreeStore<Sendable> + Send + Sync + 'static,
+> Clone for GatedStorage<InnerStorage, Identifier, Cache, Syncer, Resolver, MinimizedStore>
+{
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<
+    InnerStorage: Storage<Sendable>,
+    Identifier: ClockumentIdentifier,
+    Cache: MaterializationCache,
+    Syncer: DocumentSyncer,
+    Resolver: DependencyResolver,
     MinimizedStore: MinimizedTreeStore<future_form::Sendable> + Send + Sync + 'static,
 > GatedStorage<InnerStorage, Identifier, Cache, Syncer, Resolver, MinimizedStore>
 {
@@ -251,15 +267,15 @@ impl<
 {
     fn clone(&self) -> Self {
         Self {
-            inner_storage: (self.inner_storage).clone(),
-            is_clockument_cache: (self.is_clockument_cache).clone(),
-            clockument_identifier: (&self.clockument_identifier).clone(),
-            cache: (&self.cache).clone(),
-            dependency_resolver: (&self.dependency_resolver).clone(),
-            syncer: (&self.syncer).clone(),
-            sedimentree_locks: self.sedimentree_locks.clone(),
-            claims: self.claims.clone(),
-            minimized_store: (&self.minimized_store).clone(),
+            inner_storage: Arc::clone(&self.inner_storage),
+            is_clockument_cache: Arc::clone(&self.is_clockument_cache),
+            clockument_identifier: Arc::clone(&self.clockument_identifier),
+            cache: Arc::clone(&self.cache),
+            dependency_resolver: Arc::clone(&self.dependency_resolver),
+            syncer: Arc::clone(&self.syncer),
+            minimized_store: Arc::clone(&self.minimized_store),
+            sedimentree_locks: Arc::clone(&self.sedimentree_locks),
+            claims: Arc::clone(&self.claims),
         }
     }
 }
@@ -373,27 +389,26 @@ impl<
             }
         }
 
-        // TODO (ask Brooke): Do we need to provide the WHOLE tree or just the new data?
-        // Also ask Brooke: If the MST is unreliable why must it be user-visible? It seems like we can just ask the storage
-        // "hey do you have an updated version?" every time we need a MST... (or check the hash)
-        match self
-            .minimized_store
-            .merge(
-                id,
-                Sedimentree::new(
-                    fragments
-                        .into_iter()
-                        .map(|f| f.into_full_parts().1)
-                        .collect(),
-                    commits.into_iter().map(|f| f.into_full_parts().1).collect(),
-                ),
-            )
-            .await
-        {
-            Ok(()) => {}
-            // TODO: Do we need to propagate this?
-            Err(e) => tracing::error!("Minimized tree error: {e}"),
-        }
+        // This seems unnecessary actually
+        // TODO: Remove the type parameter referencing the MST
+        // match self
+        //     .minimized_store
+        //     .merge(
+        //         id,
+        //         Sedimentree::new(
+        //             fragments
+        //                 .into_iter()
+        //                 .map(|f| f.into_full_parts().1)
+        //                 .collect(),
+        //             commits.into_iter().map(|f| f.into_full_parts().1).collect(),
+        //         ),
+        //     )
+        //     .await
+        // {
+        //     Ok(()) => {}
+        //     // TODO: Do we need to propagate this?
+        //     Err(e) => tracing::error!("Minimized tree error: {e}"),
+        // }
 
         Ok(())
     }
@@ -467,7 +482,8 @@ impl<
         doc: &mut Automerge,
     ) -> Result<(), GatedStorageError<InnerStorage::Error, Cache::Error>> {
         let mut blobs = blobs;
-        // Sort the blob by size, because Brooke told me to (I forgor why)
+        // Sort the blob by size, because it's a rough heuristic; older chunks are often bigger
+        // This makes it faster (oldest to newest)
         blobs.sort_by(|a, b| b.contents().len().cmp(&a.contents().len()));
         let concat =
             blobs
@@ -721,6 +737,14 @@ impl<
                             tracing::error!(
                                 "Unclaimed dependency failed to resolve; canceling insert!"
                             );
+
+                            // TODO: p2p usecases with Subduction are currently broken because dependencies
+                            // inserted from a remote sync call (someone *else* syncs into *us*) cannot be
+                            // claimed.
+
+                            // To fix this, we'd need to rethink a lot of what we're doing, in partcular
+                            // probably make a new fancy protocol or something. But this works for
+                            // client/server cases.
                             return;
                         }
                     },
@@ -845,18 +869,16 @@ impl<
     }
 }
 
-#[future_form(Sendable)]
-impl<Async, InnerStorage, Identifier, Materializer, Syncer, Resolver, MinimizedStore> Storage<Async>
+impl<InnerStorage, Identifier, Materializer, Syncer, Resolver, MinimizedStore> Storage<Sendable>
     for GatedStorage<InnerStorage, Identifier, Materializer, Syncer, Resolver, MinimizedStore>
 where
-    Async: FutureForm,
     // I have NO idea how to use FutureForm correctly here
-    InnerStorage: Storage<Async> + Send + Sync + 'static,
+    InnerStorage: Storage<Sendable> + Send + Sync + 'static,
     Identifier: ClockumentIdentifier,
     Materializer: MaterializationCache,
     Syncer: DocumentSyncer,
     Resolver: DependencyResolver,
-    MinimizedStore: MinimizedTreeStore<Async> + Send + Sync + 'static,
+    MinimizedStore: MinimizedTreeStore<Sendable> + Send + Sync + 'static,
 {
     type Error = GatedStorageError<InnerStorage::Error, Materializer::Error>;
 
@@ -864,8 +886,8 @@ where
     fn save_sedimentree_id(
         &self,
         sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<(), Self::Error>> {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .save_sedimentree_id(sedimentree_id)
@@ -878,8 +900,8 @@ where
     fn delete_sedimentree_id(
         &self,
         sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<(), Self::Error>> {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .delete_sedimentree_id(sedimentree_id)
@@ -890,8 +912,8 @@ where
 
     fn load_all_sedimentree_ids(
         &self,
-    ) -> Async::Future<'_, Result<BTreeSet<SedimentreeId>, Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<HashSet<SedimentreeId>, Self::Error>> {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .load_all_sedimentree_ids()
@@ -903,8 +925,8 @@ where
     fn contains_sedimentree_id(
         &self,
         sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<bool, Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<bool, Self::Error>> {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .contains_sedimentree_id(sedimentree_id)
@@ -917,8 +939,8 @@ where
         &self,
         sedimentree_id: SedimentreeId,
         verified: VerifiedMeta<LooseCommit>,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<(), Self::Error>> {
+        Sendable::from_future(async move {
             self.try_op(sedimentree_id, Command::SaveLooseCommit(verified))
                 .await
         })
@@ -927,8 +949,8 @@ where
     fn list_commit_ids(
         &self,
         sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<std::collections::BTreeSet<CommitId>, Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<HashSet<CommitId>, Self::Error>> {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .list_commit_ids(sedimentree_id)
@@ -940,8 +962,8 @@ where
     fn load_loose_commits(
         &self,
         sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<VerifiedMeta<LooseCommit>>, Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<Vec<VerifiedMeta<LooseCommit>>, Self::Error>> {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .load_loose_commits(sedimentree_id)
@@ -953,8 +975,8 @@ where
     fn load_loose_commit_metas(
         &self,
         sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<LooseCommit>, Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<Vec<LooseCommit>, Self::Error>> {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .load_loose_commit_metas(sedimentree_id)
@@ -967,8 +989,8 @@ where
         &self,
         sedimentree_id: SedimentreeId,
         commit_id: CommitId,
-    ) -> Async::Future<'_, Result<Option<VerifiedMeta<LooseCommit>>, Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<Option<VerifiedMeta<LooseCommit>>, Self::Error>> {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .load_loose_commit(sedimentree_id, commit_id)
@@ -981,12 +1003,12 @@ where
         &self,
         sedimentree_id: SedimentreeId,
         commit_id: CommitId,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
+    ) -> BoxFuture<'_, Result<(), Self::Error>> {
         // TODO: This might be incorrect, depending on how subduction implements deletion...
         // ... since the commit might be stuck in the cache, it might not be available yet!
         // And we can't wait for a flush, because it might never be in the cache, and we don't know
         // what heads to add it to, because it shouldn't change our latest heads.
-        Async::from_future(async move {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .delete_loose_commit(sedimentree_id, commit_id)
@@ -998,9 +1020,9 @@ where
     fn delete_loose_commits(
         &self,
         sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
+    ) -> BoxFuture<'_, Result<(), Self::Error>> {
         // TODO: This might be incorrect, depending on how subduction implements deletion...
-        Async::from_future(async move {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .delete_loose_commits(sedimentree_id)
@@ -1013,8 +1035,8 @@ where
         &self,
         sedimentree_id: SedimentreeId,
         verified: VerifiedMeta<Fragment>,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<(), Self::Error>> {
+        Sendable::from_future(async move {
             self.try_op(sedimentree_id, Command::SaveFragment(verified))
                 .await
         })
@@ -1024,8 +1046,8 @@ where
         &self,
         sedimentree_id: SedimentreeId,
         fragment_head: CommitId,
-    ) -> Async::Future<'_, Result<Option<VerifiedMeta<Fragment>>, Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<Option<VerifiedMeta<Fragment>>, Self::Error>> {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .load_fragment(sedimentree_id, fragment_head)
@@ -1037,8 +1059,8 @@ where
     fn list_fragment_ids(
         &self,
         sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<std::collections::BTreeSet<CommitId>, Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<HashSet<CommitId>, Self::Error>> {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .list_fragment_ids(sedimentree_id)
@@ -1050,8 +1072,8 @@ where
     fn load_fragments(
         &self,
         sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<VerifiedMeta<Fragment>>, Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<Vec<VerifiedMeta<Fragment>>, Self::Error>> {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .load_fragments(sedimentree_id)
@@ -1063,8 +1085,8 @@ where
     fn load_fragment_metas(
         &self,
         sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<Fragment>, Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<Vec<Fragment>, Self::Error>> {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .load_fragment_metas(sedimentree_id)
@@ -1077,8 +1099,8 @@ where
         &self,
         sedimentree_id: SedimentreeId,
         fragment_head: CommitId,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<(), Self::Error>> {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .delete_fragment(sedimentree_id, fragment_head)
@@ -1090,8 +1112,8 @@ where
     fn delete_fragments(
         &self,
         sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
+    ) -> BoxFuture<'_, Result<(), Self::Error>> {
+        Sendable::from_future(async move {
             self.inner
                 .inner_storage
                 .delete_fragments(sedimentree_id)
@@ -1105,9 +1127,9 @@ where
         sedimentree_id: SedimentreeId,
         commits: Vec<VerifiedMeta<LooseCommit>>,
         fragments: Vec<VerifiedMeta<Fragment>>,
-    ) -> Async::Future<'_, Result<usize, Self::Error>> {
+    ) -> BoxFuture<'_, Result<usize, Self::Error>> {
         let len = commits.len() + fragments.len();
-        Async::from_future(async move {
+        Sendable::from_future(async move {
             if len == 0 {
                 return Ok(len);
             }

@@ -1,13 +1,21 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use automerge::Automerge;
 use clockument::document_ref::DocumentRef;
+use future_form::Sendable;
 use rand::Rng;
 use rstest::fixture;
-use sedimentree_core::id::SedimentreeId;
+use sedimentree_core::{
+    blob::{Blob, verified::VerifiedBlobMeta},
+    fragment::Fragment,
+    id::SedimentreeId,
+    loose_commit::id::CommitId,
+};
+use subduction_core::storage::{memory::MemoryStorage, traits::Storage};
+use subduction_crypto::{signer::memory::MemorySigner, verified_meta::VerifiedMeta};
 use thiserror::Error;
 
-use crate::common::fixture::{BasicPeer, DocumentData, StorageMode};
+use crate::common::fixture::{DocumentData, Peer, StorageMode};
 
 pub fn generate_sedimentree_id() -> SedimentreeId {
     let mut id = [0u8; 32];
@@ -24,7 +32,9 @@ pub fn tracing() {
     let _ = tracing_subscriber::fmt()
         .with_test_writer()
         .with_span_events(FmtSpan::CLOSE)
-        .with_env_filter(EnvFilter::new(format!("debug,automerge=off")))
+        .with_env_filter(EnvFilter::new(format!(
+            "debug,automerge=off,subduction_core=off"
+        )))
         .try_init();
 }
 
@@ -122,48 +132,55 @@ pub async fn setup_clockument(
     (root, docs)
 }
 
-pub type PeerSet = Vec<Arc<BasicPeer>>;
+#[cfg(feature = "subduction-peer")]
+pub type TestingPeer = crate::common::subduction_peer::SubductionPeer;
 
-pub fn setup_peers(setup: NetworkSetup, max_search_depth: Option<usize>) -> PeerSet {
+#[cfg(not(feature = "subduction-peer"))]
+pub type TestingPeer = crate::common::basic_peer::BasicPeer;
+
+pub type PeerSet = Vec<Arc<TestingPeer>>;
+
+pub async fn setup_peers(setup: NetworkSetup, max_search_depth: Option<usize>) -> PeerSet {
     match setup {
-        NetworkSetup::Local => vec![BasicPeer::new(
-            Duration::ZERO,
-            StorageMode::Gated,
-            max_search_depth,
-        )],
+        NetworkSetup::Local => {
+            vec![TestingPeer::new(Duration::ZERO, StorageMode::Gated, max_search_depth).await]
+        }
         NetworkSetup::Server => vec![
-            BasicPeer::new(Duration::ZERO, StorageMode::Gated, max_search_depth),
-            BasicPeer::new(
+            TestingPeer::new(Duration::ZERO, StorageMode::Gated, max_search_depth).await,
+            TestingPeer::new(
                 Duration::from_millis(20),
                 StorageMode::NotGated,
                 max_search_depth,
-            ),
+            )
+            .await,
         ],
         NetworkSetup::TwoPeers => vec![
-            BasicPeer::new(Duration::ZERO, StorageMode::Gated, max_search_depth),
-            BasicPeer::new(
+            TestingPeer::new(Duration::ZERO, StorageMode::Gated, max_search_depth).await,
+            TestingPeer::new(
                 Duration::from_millis(20),
                 StorageMode::Gated,
                 max_search_depth,
-            ),
+            )
+            .await,
         ],
         NetworkSetup::ThreePeers => vec![
-            BasicPeer::new(Duration::ZERO, StorageMode::Gated, max_search_depth),
-            BasicPeer::new(
+            TestingPeer::new(Duration::ZERO, StorageMode::Gated, max_search_depth).await,
+            TestingPeer::new(
                 Duration::from_millis(20),
                 StorageMode::Gated,
                 max_search_depth,
-            ),
-            BasicPeer::new(
+            )
+            .await,
+            TestingPeer::new(
                 Duration::from_millis(20),
                 StorageMode::Gated,
                 max_search_depth,
-            ),
+            )
+            .await,
         ],
     }
 }
 
-// formerly check_synced
 pub async fn all_have_all(peers: &PeerSet, refs: &Vec<DocumentRef>) {
     for r in refs {
         for _p in peers {
@@ -215,5 +232,48 @@ pub async fn quiessence_reached(peers: &PeerSet, timeout: u64) -> Result<(), Tes
         if time == 0 {
             return Err(TestError::DidNotQuiesce);
         }
+    }
+}
+
+pub async fn seal_fragments(doc: Automerge, id: SedimentreeId) -> Vec<VerifiedMeta<Fragment>> {
+    let frags = doc.fragments(..);
+    let bundle = doc.bundle_fragments(frags.clone());
+    let mut verified = Vec::new();
+    for (frag, blob) in frags.into_iter().zip(bundle) {
+        let mut boundary = BTreeSet::new();
+        for bound in frag.boundary {
+            boundary.insert(CommitId::new(bound.0));
+        }
+
+        let checkpoints = frag
+            .checkpoints
+            .into_iter()
+            .map(|c| CommitId::new(c.0))
+            .collect::<Vec<_>>();
+
+        // todo: probably don't generate every time; keep it per peer
+        let verified_meta: VerifiedMeta<Fragment> = VerifiedMeta::seal::<Sendable, _>(
+            &MemorySigner::generate(),
+            (
+                id,
+                CommitId::new(frag.head.0),
+                boundary,
+                checkpoints.to_vec(),
+            ),
+            VerifiedBlobMeta::new(Blob::new(blob)),
+        )
+        .await
+        .expect("signing error");
+        verified.push(verified_meta);
+    }
+    verified
+}
+
+pub async fn put_in_storage(storage: &MemoryStorage, docs: Vec<(SedimentreeId, Automerge)>) {
+    for (id, doc) in docs {
+        let verified = seal_fragments(doc, id).await;
+        Storage::<Sendable>::save_batch(storage, id, Vec::new(), verified)
+            .await
+            .unwrap();
     }
 }

@@ -20,7 +20,7 @@ indextree = "4.9.1"
 rand = "0.10.3"
 rstest = "0.29.0"
 sedimentree_core = "0.18.0"
-subduction_core = "0.22.0"
+subduction_core = { version = "0.22.0", features = ["test_utils"] }
 subduction_crypto = "0.13.0"
 thiserror = "2.0.21"
 tokio = { version = "1.53.1", features = ["full"] }
@@ -31,3 +31,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dev-dependencies]
 tokio-stream = { version = "0.1.18", features = ["sync"] }
 tracing-subscriber = "0.3.23"
+
+[features]
+subduction-peer = []

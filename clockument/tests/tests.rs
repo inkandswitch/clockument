@@ -1,12 +1,14 @@
 use std::{collections::HashMap, error::Error, sync::Arc};
 
+use crate::common::fixture::Peer;
+use crate::common::utils::TestingPeer;
 use automerge::Automerge;
 use clockument::{dependency::MaterializationCache, document_ref::DocumentRef, heads::Heads};
 use rstest::rstest;
 use sedimentree_core::id::SedimentreeId;
 
 use crate::common::{
-    fixture::{BasicPeer, DocumentData},
+    fixture::DocumentData,
     utils::{
         ClockumentConfig, NetworkSetup, PeerSet, all_have, all_have_all, generate_sedimentree_id,
         make_doc, none_have, setup_clockument, setup_peers, tracing,
@@ -25,7 +27,7 @@ type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 async fn connect_all(peers: &PeerSet) {
     for i in 0..peers.len() {
         for j in (i + 1)..peers.len() {
-            BasicPeer::connect(peers[i].clone(), peers[j].clone()).await;
+            TestingPeer::connect(peers[i].clone(), peers[j].clone()).await;
         }
     }
 }
@@ -37,7 +39,7 @@ fn root_of(docs: &Docs, root: SedimentreeId) -> Automerge {
         .expect("root should be in the docs")
 }
 
-async fn insert_dependencies(peer: &BasicPeer, root: SedimentreeId, docs: &Docs) {
+async fn insert_dependencies(peer: &TestingPeer, root: SedimentreeId, docs: &Docs) {
     for (id, doc) in docs {
         if *id != root {
             peer.store_doc(doc.clone(), *id).await;
@@ -45,7 +47,7 @@ async fn insert_dependencies(peer: &BasicPeer, root: SedimentreeId, docs: &Docs)
     }
 }
 
-async fn insert_all(peer: &BasicPeer, docs: &Docs) {
+async fn insert_all(peer: &TestingPeer, docs: &Docs) {
     for (id, doc) in docs {
         peer.store_doc(doc.clone(), *id).await;
     }
@@ -57,14 +59,14 @@ async fn check_synced(peers: &PeerSet, docs: &Docs) {
 }
 
 async fn get_doc(
-    peer: &BasicPeer,
+    peer: &TestingPeer,
     id: SedimentreeId,
 ) -> Result<Arc<Automerge>, Box<dyn Error + Send + Sync>> {
     Ok(peer
         .cache
         .materialize_document(id)
         .await?
-        .expect("document should be materializable"))
+        .expect("can't get"))
 }
 
 // get heads of all docs
@@ -128,7 +130,7 @@ async fn root_without_dependencies_persists_immediately(
     #[case] config: ClockumentConfig,
     #[case] network_setup: NetworkSetup,
 ) -> TestResult {
-    let set = setup_peers(network_setup, None);
+    let set = setup_peers(network_setup, None).await;
     connect_all(&set).await;
     let (root, docs) = setup_clockument(config).await;
 
@@ -160,7 +162,7 @@ async fn unclaimed_root_with_missing_dependencies_is_dropped(
     #[case] config: ClockumentConfig,
     #[case] network_setup: NetworkSetup,
 ) -> TestResult {
-    let set = setup_peers(network_setup, None);
+    let set = setup_peers(network_setup, None).await;
     connect_all(&set).await;
     let (root, docs) = setup_clockument(config).await;
     let root_doc = root_of(&docs, root);
@@ -219,7 +221,7 @@ async fn locally_claimed_root_with_missing_dependencies_is_synced(
     #[case] config: ClockumentConfig,
     #[case] network_setup: NetworkSetup,
 ) -> TestResult {
-    let set = setup_peers(network_setup, None);
+    let set = setup_peers(network_setup, None).await;
     connect_all(&set).await;
     let (root, docs) = setup_clockument(config).await;
     let root_doc = root_of(&docs, root);
@@ -266,7 +268,7 @@ async fn dependencies_first_then_root_persists(
     #[case] config: ClockumentConfig,
     #[case] network_setup: NetworkSetup,
 ) -> TestResult {
-    let set = setup_peers(network_setup, None);
+    let set = setup_peers(network_setup, None).await;
     connect_all(&set).await;
     let (root, docs) = setup_clockument(config).await;
     let root_doc = root_of(&docs, root);
@@ -309,7 +311,7 @@ async fn standalone_document_persists_without_root(
     _tracing: (),
     #[case] network_setup: NetworkSetup,
 ) -> TestResult {
-    let set = setup_peers(network_setup, None);
+    let set = setup_peers(network_setup, None).await;
     connect_all(&set).await;
     let (root, docs) = setup_clockument(ClockumentConfig::ShallowNested { dependencies: 5 }).await;
 
@@ -341,7 +343,7 @@ async fn non_clockument_persists_without_its_dependencies(
     _tracing: (),
     #[case] network_setup: NetworkSetup,
 ) -> TestResult {
-    let set = setup_peers(network_setup, None);
+    let set = setup_peers(network_setup, None).await;
     connect_all(&set).await;
 
     // A plain document that references something that doesn't exist anywhere.
@@ -365,7 +367,7 @@ async fn non_clockument_persists_without_its_dependencies(
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
 async fn root_waits_for_dependency_at_sufficient_heads(_tracing: ()) -> TestResult {
-    let set = setup_peers(NetworkSetup::Local, None);
+    let set = setup_peers(NetworkSetup::Local, None).await;
     let dep_id = generate_sedimentree_id();
     let dep_doc_1 = make_doc(false, Vec::new());
     let dep_doc_2 = bump(&dep_doc_1);
@@ -403,7 +405,7 @@ async fn root_waits_for_dependency_at_sufficient_heads(_tracing: ()) -> TestResu
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
 async fn root_accepts_dependency_at_ancestor_heads(_tracing: ()) -> TestResult {
-    let set = setup_peers(NetworkSetup::Local, None);
+    let set = setup_peers(NetworkSetup::Local, None).await;
     let dep_id = generate_sedimentree_id();
     let dep_doc_old = make_doc(false, Vec::new());
     let dep_doc_new = bump(&dep_doc_old);
@@ -431,7 +433,7 @@ async fn root_accepts_dependency_at_ancestor_heads(_tracing: ()) -> TestResult {
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
 async fn multiple_root_versions_resolve_independently(_tracing: ()) -> TestResult {
-    let set = setup_peers(NetworkSetup::Local, None);
+    let set = setup_peers(NetworkSetup::Local, None).await;
     let dep_a_id = generate_sedimentree_id();
     let dep_b_id = generate_sedimentree_id();
     let dep_a_doc = make_doc(false, Vec::new());
@@ -481,7 +483,7 @@ async fn shared_dependency_blocks_root_until_present(
     _tracing: (),
     #[case] network_setup: NetworkSetup,
 ) -> TestResult {
-    let set = setup_peers(network_setup, None);
+    let set = setup_peers(network_setup, None).await;
     connect_all(&set).await;
 
     let shared_id = generate_sedimentree_id();
@@ -536,7 +538,7 @@ async fn reinserting_same_data_is_idempotent(
     #[case] config: ClockumentConfig,
     #[case] network_setup: NetworkSetup,
 ) -> TestResult {
-    let set = setup_peers(network_setup, None);
+    let set = setup_peers(network_setup, None).await;
     connect_all(&set).await;
     let (_root, docs) = setup_clockument(config).await;
 
@@ -567,7 +569,7 @@ async fn concurrent_root_versions_diverge_then_merge(
     _tracing: (),
     #[case] network_setup: NetworkSetup,
 ) -> TestResult {
-    let set = setup_peers(network_setup, None);
+    let set = setup_peers(network_setup, None).await;
     connect_all(&set).await;
     let (root, docs) = setup_clockument(ClockumentConfig::RootOnly).await;
 
@@ -620,7 +622,7 @@ async fn newly_connected_peer_catches_up(
 ) -> TestResult {
     let (root, docs) = setup_clockument(config).await;
 
-    let mut set = setup_peers(network_setup, None);
+    let mut set = setup_peers(network_setup, None).await;
     let new_peer = set.pop().unwrap();
     connect_all(&set).await;
 
@@ -633,7 +635,7 @@ async fn newly_connected_peer_catches_up(
     }
 
     for peer in &set {
-        BasicPeer::connect(peer.clone(), new_peer.clone()).await;
+        TestingPeer::connect(peer.clone(), new_peer.clone()).await;
     }
     set.push(new_peer.clone());
 
@@ -671,7 +673,7 @@ async fn reconnected_peer_catches_up(
 ) -> TestResult {
     let (root, docs) = setup_clockument(config).await;
 
-    let mut set = setup_peers(network_setup, None);
+    let mut set = setup_peers(network_setup, None).await;
     connect_all(&set).await;
 
     insert_all(&set[0], &docs).await;
@@ -681,7 +683,7 @@ async fn reconnected_peer_catches_up(
     // Disconnect
     let recon_peer = set.pop().unwrap();
     for peer in &set {
-        BasicPeer::disconnect(peer.clone(), recon_peer.clone()).await;
+        TestingPeer::disconnect(peer.clone(), recon_peer.clone()).await;
     }
 
     // Touch some data
@@ -703,7 +705,7 @@ async fn reconnected_peer_catches_up(
 
     // Reconnect
     for peer in &set {
-        BasicPeer::connect(peer.clone(), recon_peer.clone()).await;
+        TestingPeer::connect(peer.clone(), recon_peer.clone()).await;
     }
     set.push(recon_peer.clone());
 
@@ -748,7 +750,7 @@ async fn healthy_server_data_is_adopted(
     #[case] config: ClockumentConfig,
     #[case] root_first: bool,
 ) -> TestResult {
-    let set = setup_peers(NetworkSetup::Server, None);
+    let set = setup_peers(NetworkSetup::Server, None).await;
     connect_all(&set).await;
     let (root, mut docs) = setup_clockument(config).await;
     let root_ref = ref_of(&root_of(&docs, root), root);
@@ -783,7 +785,7 @@ async fn healthy_server_data_is_adopted(
 #[case(ClockumentConfig::DeeplyNested { levels: 4, branching_factor: 2 })]
 #[case(ClockumentConfig::DeeplyNested { levels: 4, branching_factor: 2 })]
 async fn bad_server_data_is_adopted(_tracing: (), #[case] config: ClockumentConfig) -> TestResult {
-    let set = setup_peers(NetworkSetup::Server, None);
+    let set = setup_peers(NetworkSetup::Server, None).await;
     connect_all(&set).await;
     let (root, docs) = setup_clockument(config).await;
     let root_doc = root_of(&docs, root);
@@ -809,11 +811,11 @@ async fn bad_server_data_is_adopted(_tracing: (), #[case] config: ClockumentConf
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
 async fn disconnected_peer_receives_no_further_writes(_tracing: ()) -> TestResult {
-    let set = setup_peers(NetworkSetup::Server, None);
+    let set = setup_peers(NetworkSetup::Server, None).await;
     connect_all(&set).await;
     let (_root, docs) = setup_clockument(ClockumentConfig::ShallowNested { dependencies: 5 }).await;
 
-    BasicPeer::disconnect(set[0].clone(), set[1].clone()).await;
+    TestingPeer::disconnect(set[0].clone(), set[1].clone()).await;
 
     insert_all(&set[0], &docs).await;
     quiessence_reached(&set, 20000).await?;
@@ -833,7 +835,7 @@ async fn disconnected_peer_receives_no_further_writes(_tracing: ()) -> TestResul
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
 async fn failing_root_does_not_affect_other_root_sharing_a_dependency(_tracing: ()) -> TestResult {
-    let set = setup_peers(NetworkSetup::Local, None);
+    let set = setup_peers(NetworkSetup::Local, None).await;
 
     let shared_doc = make_doc(false, Vec::new());
     let shared_id = generate_sedimentree_id();
@@ -872,7 +874,7 @@ async fn failing_root_does_not_affect_other_root_sharing_a_dependency(_tracing: 
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
 async fn updated_root_waits_for_new_dependency_heads(_tracing: ()) -> TestResult {
-    let set = setup_peers(NetworkSetup::Local, None);
+    let set = setup_peers(NetworkSetup::Local, None).await;
 
     let dep_id = generate_sedimentree_id();
     let dep_doc_1 = make_doc(false, Vec::new());
@@ -924,7 +926,7 @@ async fn max_search_depth_limits_inspection(
     #[case] chain_len: usize,
     #[case] root_should_persist: bool,
 ) -> TestResult {
-    let set = setup_peers(NetworkSetup::Local, max_depth);
+    let set = setup_peers(NetworkSetup::Local, max_depth).await;
 
     let mut next = ref_of(&make_doc(false, Vec::new()), generate_sedimentree_id());
     for _ in 0..(chain_len - 1) {
@@ -951,7 +953,7 @@ async fn max_search_depth_limits_inspection(
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
 async fn dependency_sync_failure_withholds_root_from_that_peer_only(_tracing: ()) -> TestResult {
-    let set = setup_peers(NetworkSetup::ThreePeers, None);
+    let set = setup_peers(NetworkSetup::ThreePeers, None).await;
     connect_all(&set).await;
     let (root, docs) = setup_clockument(ClockumentConfig::ShallowNested { dependencies: 1 }).await;
     let dep_id = docs[0].0;
@@ -989,7 +991,7 @@ async fn dependency_sync_failure_withholds_root_from_that_peer_only(_tracing: ()
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
 async fn root_is_not_uploaded_to_peer_that_failed_any_dependency(_tracing: ()) -> TestResult {
-    let set = setup_peers(NetworkSetup::Server, None);
+    let set = setup_peers(NetworkSetup::Server, None).await;
     connect_all(&set).await;
     let (root, docs) = setup_clockument(ClockumentConfig::ShallowNested { dependencies: 2 }).await;
     let blocked_id = docs[0].0;
@@ -1031,18 +1033,24 @@ async fn preexisting_storage_can_be_synced_after_boot(
     _tracing: (),
     #[case] config: ClockumentConfig,
 ) -> TestResult {
-    let set = setup_peers(NetworkSetup::TwoPeers, None);
-    connect_all(&set).await;
-    let (root, docs) = setup_clockument(config).await;
+    use std::time::Duration;
 
-    for (id, doc) in &docs {
-        set[0].store_doc_ungated(doc.clone(), *id).await;
-    }
+    use crate::common::fixture::StorageMode;
+
+    let (root, docs) = setup_clockument(config).await;
+    let set = vec![
+        TestingPeer::new_with_data(Duration::ZERO, StorageMode::Gated, None, docs.clone()).await,
+        TestingPeer::new(Duration::from_millis(20), StorageMode::Gated, None).await,
+    ];
+
+    connect_all(&set).await;
     quiessence_reached(&set, 20000).await?;
 
     // Visible locally, but GatedStorage never saw an insert, so nothing was shared.
     check_synced(&vec![set[0].clone()], &docs).await;
     for (id, doc) in &docs {
+        use crate::common::fixture::Peer;
+
         assert!(!set[1].has_heads(&ref_of(doc, *id)).await);
     }
 
