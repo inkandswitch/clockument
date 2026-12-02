@@ -359,7 +359,7 @@ async fn reconcile_dependency<
             Reconciliation::Resolved {
                 dependencies: Default::default(),
             },
-            errored_peers,
+            successful_peers,
         ));
     }
 
@@ -410,19 +410,27 @@ async fn get_dependencies<Resolver: DependencyResolver>(
         let dependencies = resolver.get_dependencies(&tx_after);
 
         for dep in dependencies {
-            // insert same heads_before and heads_after to start with
-            depmap
-                .0
-                .insert(dep.id(), (dep.heads().clone(), dep.heads().clone()));
+            // If the heads_before and heads_after on our parent are the same, so are ours.
+            if heads_before == heads_after {
+                depmap
+                    .0
+                    .insert(dep.id(), (dep.heads().clone(), dep.heads().clone()));
+            }
+            // Otherwise, start by assuming we just added the dependency. We'll check the parent's heads_before later if needed.
+            else {
+                depmap
+                    .0
+                    .insert(dep.id(), (Default::default(), dep.heads().clone()));
+            }
         }
     }
 
     // if the root heads_before and heads_after are not the same, we might have differing deps!
     // so, we'd better check the deps before.
-    if heads_before != heads_after {
+    if heads_before != heads_after && heads_before.len() > 0 {
         let patchlog = PatchLog::inactive();
         let tx_before = doc
-            .transaction_at(patchlog, heads_after.iter().as_slice())
+            .transaction_at(patchlog, heads_before.iter().as_slice())
             .expect("patch log is fine");
         let dependencies_before = resolver.get_dependencies(&tx_before);
 

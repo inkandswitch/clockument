@@ -47,14 +47,6 @@ pub struct DocumentData {
     pub is_clockument: bool,
 }
 
-impl DocumentData {
-    fn touch(tx: &mut Transaction) {
-        let mut this: Self = autosurgeon::hydrate(tx).expect("hydrate failure");
-        this.data += 1;
-        autosurgeon::reconcile(tx, this).expect("reconcile failure");
-    }
-}
-
 #[derive(Debug)]
 struct TestIdentifier {}
 
@@ -64,32 +56,22 @@ impl ClockumentIdentifier for TestIdentifier {
     }
 
     fn identify(&self, tx: &Transaction<'_>) -> ClockumentIdentification {
-        match tx
-            .get(automerge::ROOT, Prop::Map("type".into()))
-            .expect("automerge error")
-        {
-            Some((val, _id)) => match val.as_str() {
-                Some(s) => {
-                    if s == "clockument" {
-                        ClockumentIdentification::Yes
-                    } else {
-                        ClockumentIdentification::No
-                    }
-                }
-                None => ClockumentIdentification::No,
-            },
-            None => ClockumentIdentification::No,
+        let data: DocumentData = autosurgeon::hydrate(tx).unwrap();
+        if data.is_clockument {
+            ClockumentIdentification::Yes
+        } else {
+            ClockumentIdentification::No
         }
     }
 }
 
 #[derive(Debug)]
-struct TestMaterializationCache {
+pub struct TestMaterializationCache {
     storage: MemoryStorage,
 }
 
 #[derive(thiserror::Error, Debug)]
-enum TestMaterializationCacheError {
+pub enum TestMaterializationCacheError {
     #[error(transparent)]
     Storage(#[from] MemoryStorageError),
 }
@@ -166,12 +148,12 @@ impl MaterializationCache for TestMaterializationCache {
 }
 
 #[derive(Debug)]
-struct TestSyncer {
+pub struct TestSyncer {
     peer: OnceLock<Arc<Peer>>,
 }
 
 #[derive(Error, Debug)]
-enum TestSyncerError {
+pub enum TestSyncerError {
     #[error("no such peer")]
     NoSuchPeer,
 }
@@ -186,7 +168,7 @@ impl DocumentSyncer for TestSyncer {
             peers.get(&peer).cloned()
         };
         if let Some(p) = peer {
-            Peer::sync(this_peer.clone(), p.clone(), id).await;
+            this_peer.sync(p.clone(), id).await;
             let commits = p.storage.load_loose_commits(id).await.unwrap();
             let frags = p.storage.load_fragments(id).await.unwrap();
             let tree = Sedimentree::new(
@@ -213,16 +195,21 @@ impl DocumentSyncer for TestSyncer {
 }
 
 #[derive(Debug)]
-struct TestResolver {}
+pub struct TestResolver {
+    max_search_depth: Option<usize>,
+}
 
 impl DependencyResolver for TestResolver {
     fn get_dependencies(&self, tx: &Transaction) -> HashSet<DocumentRef> {
+        if Heads::from(tx.get_heads()) == Heads::default() {
+            return HashSet::new();
+        }
         let data: DocumentData = autosurgeon::hydrate(tx).unwrap();
         data.deps.into_iter().collect()
     }
 
     fn max_search_depth(&self) -> Option<usize> {
-        None
+        self.max_search_depth
     }
 }
 
@@ -264,6 +251,7 @@ impl GatedDynStorage {
         syncer: Arc<TestSyncer>,
         cache: Arc<TestMaterializationCache>,
         inner_storage: Arc<MemoryStorage>,
+        max_search_depth: Option<usize>,
     ) -> Self {
         Self {
             // TODO: probably fix the arc spam
@@ -272,7 +260,7 @@ impl GatedDynStorage {
                 Arc::new(TestIdentifier {}),
                 cache,
                 syncer,
-                Arc::new(TestResolver {}),
+                Arc::new(TestResolver { max_search_depth }),
                 Arc::new(MemoryMinimizedTreeStore::new()),
             ),
         }
@@ -360,8 +348,10 @@ impl DynStorage for MemoryDynStorage {
 }
 
 pub struct Peer {
+    // this is AWFUL but it's just for tests so who cares
     pub storage: Arc<dyn DynStorage>,
     pub cache: Arc<TestMaterializationCache>,
+    gated_storage: Option<Arc<GatedDynStorage>>,
     peers: Arc<std::sync::Mutex<HashMap<PeerId, Arc<Peer>>>>,
     ping: Duration,
     last_peer_id: AtomicUsize,
@@ -380,7 +370,7 @@ pub enum StorageMode {
 }
 
 impl Peer {
-    pub fn new(ping: Duration, mode: StorageMode) -> Arc<Self> {
+    pub fn new(ping: Duration, mode: StorageMode, max_search_depth: Option<usize>) -> Arc<Self> {
         match mode {
             StorageMode::Gated => {
                 let syncer = Arc::new(TestSyncer {
@@ -391,19 +381,22 @@ impl Peer {
                 let cache = Arc::new(TestMaterializationCache {
                     storage: (*inner_storage).clone(),
                 });
+                let dyn_storage = Arc::new(GatedDynStorage::new(
+                    syncer.clone(),
+                    cache.clone(),
+                    inner_storage,
+                    max_search_depth,
+                ));
                 let this = Arc::new(Self {
-                    storage: Arc::new(GatedDynStorage::new(
-                        syncer.clone(),
-                        cache.clone(),
-                        inner_storage,
-                    )),
+                    storage: dyn_storage.clone(),
                     ping,
                     cache,
+                    gated_storage: Some(dyn_storage),
                     peers: Default::default(),
                     last_peer_id: Default::default(),
                     sync_count: Default::default(),
                 });
-                syncer.peer.set(this.clone());
+                syncer.peer.set(this.clone()).expect("didn't work");
                 this
             }
             StorageMode::NotGated => {
@@ -415,6 +408,7 @@ impl Peer {
                     storage,
                     cache,
                     ping,
+                    gated_storage: None,
                     peers: Default::default(),
                     last_peer_id: Default::default(),
                     sync_count: Default::default(),
@@ -461,28 +455,113 @@ impl Peer {
         }
     }
 
-    pub async fn sync(peer_a: Arc<Self>, peer_b: Arc<Self>, id: SedimentreeId) {
-        tokio::time::sleep(peer_a.ping + peer_b.ping).await;
-        peer_a.sync_from(peer_b.clone(), id).await;
-        peer_b.sync_from(peer_a, id).await;
+    pub async fn request_sync(&self, id: SedimentreeId) {
+        // For peers with gated storage, all syncs must happen by request.
+        if let Some(storage) = &self.gated_storage {
+            storage.storage.sync(id).await.unwrap();
+        }
+        // For regular storage, we can sync directly
+        else {
+            let peers = self.peers.lock().unwrap().clone();
+            for (_, peer) in peers {
+                self.sync_from(peer, id).await;
+            }
+        }
     }
 
-    async fn sync_from(&self, other: Arc<Self>, id: SedimentreeId) {
+    async fn sync(&self, other: Arc<Self>, id: SedimentreeId) {
+        tokio::time::sleep(self.ping + other.ping).await;
+        if !self.sync_from(other.clone(), id).await {
+            return;
+        }
+
+        // Automatically request a sync from the other side.
+        // This might interact weirdly with some tests, since it's doing a lot of heavy lifting.
+        // It's also backwards from the real world: in reality the other peer would receive a notification over the wire
+        // and then decide whether to attempt a sync, and inform GatedStorage then.
+        other.request_sync(id).await;
+    }
+
+    /// Download stuff from other, and insert into ourself.
+    /// This had better be triggered from something in gated storage! (through DocumentSyncer)
+    // TOOD (ask brooke?): Does this even work?
+    async fn sync_from(&self, other: Arc<Self>, id: SedimentreeId) -> bool {
         self.sync_count.fetch_add(1, Ordering::Relaxed);
-        let commits = other
+        let other_commits = other
             .storage
             .load_loose_commits(id)
             .await
             .expect("storage error");
-        let fragments = other
+        let other_fragments = other
             .storage
             .load_fragments(id)
             .await
             .expect("storage error");
+
+        let self_commits = self
+            .storage
+            .load_loose_commits(id)
+            .await
+            .expect("storage error");
+        let self_fragments = self
+            .storage
+            .load_fragments(id)
+            .await
+            .expect("storage error");
+
+        let commits: Vec<_> = other_commits
+            .iter()
+            .filter(|other| {
+                !self_commits
+                    .iter()
+                    .any(|verified| verified.payload() == other.payload())
+            })
+            .cloned()
+            .collect();
+
+        let fragments: Vec<_> = other_fragments
+            .iter()
+            .filter(|other| {
+                !self_fragments
+                    .iter()
+                    .any(|verified| verified.payload() == other.payload())
+            })
+            .cloned()
+            .collect();
+
+        let rev_commits: Vec<_> = self_commits
+            .iter()
+            .filter(|other| {
+                !other_commits
+                    .iter()
+                    .any(|verified| verified.payload() == other.payload())
+            })
+            .cloned()
+            .collect();
+
+        let rev_fragments: Vec<_> = self_fragments
+            .iter()
+            .filter(|other| {
+                !other_fragments
+                    .iter()
+                    .any(|verified| verified.payload() == other.payload())
+            })
+            .cloned()
+            .collect();
+
+        if commits.len() == 0
+            && fragments.len() == 0
+            && rev_fragments.len() == 0
+            && rev_commits.len() == 0
+        {
+            return false;
+        }
+
         self.storage
             .save_batch(id, commits, fragments)
             .await
             .expect("storage error");
+        return true;
     }
 
     pub fn sync_count(&self) -> usize {
@@ -494,6 +573,12 @@ impl Peer {
             .has_heads(doc.id(), doc.heads())
             .await
             .expect("has heads failed")
+    }
+
+    pub async fn track_insert(&self, doc: &DocumentRef) {
+        if let Some(gated) = &self.gated_storage {
+            gated.storage.track_insert(doc).await;
+        }
     }
 
     pub async fn store_doc(&self, doc: Automerge, id: SedimentreeId) {

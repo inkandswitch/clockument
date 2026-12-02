@@ -26,6 +26,7 @@ use crate::{
         Claimant, Claims, DependencyResolution, DependencyResolver, MaterializationCache,
         reconcile_dependencies,
     },
+    document_ref::DocumentRef,
     heads::Heads,
 };
 
@@ -185,6 +186,8 @@ impl<
     MinimizedStore: MinimizedTreeStore<future_form::Sendable> + Send + Sync + 'static,
 > GatedStorage<InnerStorage, Identifier, Cache, Syncer, Resolver, MinimizedStore>
 {
+    // TODO: very very important. How do we want to handle existing claims when we construct this?
+    // We probably ask the user to call track_insert and then sync on locally found clockuments? Maybe we can do that ourselves?
     pub fn new(
         inner_storage: Arc<InnerStorage>,
         clockument_identifier: Arc<Identifier>,
@@ -236,7 +239,7 @@ struct GatedStorageInner<
     // no peers claim to have all the heads of that insertion, and the insertion is not local.
     // Because heads are unique across documents, we just map the CommitId and don't bother storing
     // the SedimentreeId.
-    claims: Arc<std::sync::Mutex<HashMap<CommitId, Claims>>>,
+    claims: Arc<tokio::sync::Mutex<HashMap<CommitId, Claims>>>,
 }
 impl<
     InnerStorage: Storage<Sendable>,
@@ -614,6 +617,7 @@ impl<
             }
 
             // Ok, so our heads did change. We have to enqueue a sync.
+            // This must necessarily be fire-and-forget; additionally, we don't hold the document lock within the spawned task.
             self.enqueue_flush(id, heads_before, Arc::new(doc), command_buffer)
                 .await;
         }
@@ -635,8 +639,7 @@ impl<
             // TODO: we MUST figure out how to lock the clockument's cache here so that nobody can insert additional content
 
             let claims = {
-                let claims = inner.claims.lock().expect("someone else panicked");
-                let mut found_claims: Option<Claims> = None;
+                let claims = inner.claims.lock().await;
 
                 // The claim logic here is complicated, so pay attention.
 
@@ -668,6 +671,7 @@ impl<
                 // insertion... if so that's a problem for multi-remote usecases, since one remote may claim one head and the other might claim the other
                 // head, on the same insertion.)
 
+                let mut found_claims: Option<Claims> = None;
                 for head in &heads_after {
                     let head = CommitId::new(head.0);
                     if let Some(claim) = claims.get(&head) {
@@ -677,6 +681,10 @@ impl<
                         } else {
                             found_claims = Some(claim.clone());
                         }
+                    } else {
+                        // here, we found a head that wasn't claimed at all!!
+                        found_claims = Some(Claims::default());
+                        break;
                     }
                 }
 
@@ -689,7 +697,7 @@ impl<
                 claims
             };
 
-            // 2pc: Prepare phase
+            // 2pc-ish: Prepare phase
             let deps = reconcile_dependencies(
                 inner.syncer.clone(),
                 inner.dependency_resolver.clone(),
@@ -734,7 +742,7 @@ impl<
             // that whenever we write data to the inner storage, we also write the data to the local AM storage.
             // The reverse is not true; users need to explicitly insert into Automerge storage first, then Subduction, for new data.
 
-            // 2pc: Commit phase
+            // 2pc-ish: Commit phase
 
             // Pretty sure we're OK to only lock during the apply...
             // None of the previous code in this method materializes the root clockument, since it's
@@ -751,8 +759,12 @@ impl<
             drop(_lock);
 
             // After we apply the commands, we have a local claim to the heads.
+            // We keep this lock held until we're done syncing the root clockument.
+            // This is important because we must have the correct claims after the insert; if during syncing,
+            // we end up getting new data, we might process that data without having inserted the claims yet!!!
+            // TODO: Make this a per-document lock so that we don't have to keep things locked for many syncing docs?
+            let mut claims = inner.claims.lock().await;
             {
-                let mut claims = inner.claims.lock().expect("someone else panicked");
                 for head in heads_after {
                     let head = CommitId::new(head.0);
                     let claims = claims.entry(head).or_default();
@@ -777,7 +789,6 @@ impl<
                 // If new data is here, it'll get stuck in a pending clockument insertion so it's not claimed locally yet.
                 let claimed_heads = inner.syncer.sync(peer, id).await;
                 if let Ok(heads) = claimed_heads {
-                    let mut claims = inner.claims.lock().expect("someone else panicked");
                     for head in heads {
                         let claims = claims.entry(head).or_default();
                         claims.0.insert(Claimant::Remote(peer));
@@ -822,10 +833,11 @@ impl<
 
     /// When there's new data to track, you MUST call this before calling Subduction.store_fragments and similar methods.
     /// This ensures that when those fragments hit the gated storage correctly, we know to handle them as local inserts
-    /// instead of local syncs.
-    pub async fn track_insert(&self, id: SedimentreeId, heads: Heads) {
-        let mut claims = self.inner.claims.lock().expect("someone else panicked");
-        for head in heads {
+    /// instead of remote syncs.
+    /// This is only necessary for clockuments.
+    pub async fn track_insert(&self, ref_: &DocumentRef) {
+        let mut claims = self.inner.claims.lock().await;
+        for head in ref_.heads() {
             let entry = claims.entry(CommitId::new(head.0)).or_default();
             entry.0.insert(Claimant::Local);
         }
@@ -1084,6 +1096,9 @@ where
     ) -> Async::Future<'_, Result<usize, Self::Error>> {
         let len = commits.len() + fragments.len();
         Async::from_future(async move {
+            if len == 0 {
+                return Ok(len);
+            }
             self.try_op(sedimentree_id, Command::SaveBatch(commits, fragments))
                 .await?;
             Ok(len)

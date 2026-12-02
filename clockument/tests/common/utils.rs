@@ -18,20 +18,27 @@ pub fn generate_sedimentree_id() -> SedimentreeId {
 
 #[fixture]
 pub fn tracing() {
+    use tracing_subscriber::EnvFilter;
     use tracing_subscriber::fmt::format::FmtSpan;
 
     let _ = tracing_subscriber::fmt()
         .with_test_writer()
         .with_span_events(FmtSpan::CLOSE)
-        .with_max_level(::tracing::Level::INFO)
+        .with_env_filter(EnvFilter::new(format!("debug,automerge=off")))
         .try_init();
 }
 
 /// The test is run with a variety of different setups.
+#[derive(Copy, Clone)]
 pub enum NetworkSetup {
-    DiskOnly,
-    DiskAndServer,
-    DiskAndTwoPeers,
+    /// There is only a single local user (no network).
+    Local,
+    /// There is one user connected to a brainless sync server.
+    Server,
+    /// There are two peers connected to each other, each having gated storage.
+    TwoPeers,
+    /// There are three peers all interconnected, each having gated storage.
+    ThreePeers,
 }
 
 pub enum ClockumentConfig {
@@ -117,17 +124,41 @@ pub async fn setup_clockument(
 
 pub type PeerSet = Vec<Arc<Peer>>;
 
-pub fn make_target_set(setup: NetworkSetup) -> PeerSet {
+pub fn setup_peers(setup: NetworkSetup, max_search_depth: Option<usize>) -> PeerSet {
     match setup {
-        NetworkSetup::DiskOnly => vec![Peer::new(Duration::ZERO, StorageMode::Gated)],
-        NetworkSetup::DiskAndServer => vec![
-            Peer::new(Duration::ZERO, StorageMode::Gated),
-            Peer::new(Duration::from_millis(20), StorageMode::NotGated),
+        NetworkSetup::Local => vec![Peer::new(
+            Duration::ZERO,
+            StorageMode::Gated,
+            max_search_depth,
+        )],
+        NetworkSetup::Server => vec![
+            Peer::new(Duration::ZERO, StorageMode::Gated, max_search_depth),
+            Peer::new(
+                Duration::from_millis(20),
+                StorageMode::NotGated,
+                max_search_depth,
+            ),
         ],
-        NetworkSetup::DiskAndTwoPeers => vec![
-            Peer::new(Duration::ZERO, StorageMode::Gated),
-            Peer::new(Duration::from_millis(20), StorageMode::Gated),
-            Peer::new(Duration::from_millis(20), StorageMode::Gated),
+        NetworkSetup::TwoPeers => vec![
+            Peer::new(Duration::ZERO, StorageMode::Gated, max_search_depth),
+            Peer::new(
+                Duration::from_millis(20),
+                StorageMode::Gated,
+                max_search_depth,
+            ),
+        ],
+        NetworkSetup::ThreePeers => vec![
+            Peer::new(Duration::ZERO, StorageMode::Gated, max_search_depth),
+            Peer::new(
+                Duration::from_millis(20),
+                StorageMode::Gated,
+                max_search_depth,
+            ),
+            Peer::new(
+                Duration::from_millis(20),
+                StorageMode::Gated,
+                max_search_depth,
+            ),
         ],
     }
 }
@@ -159,6 +190,24 @@ pub async fn none_have(targets: &PeerSet, doc_ref: &DocumentRef) -> bool {
     true
 }
 
+pub async fn none_have_except(index: usize, targets: &PeerSet, doc_ref: &DocumentRef) -> bool {
+    let mut i = 0usize;
+    for t in targets {
+        if i == index {
+            if !t.has_heads(doc_ref).await {
+                return false;
+            }
+        } else {
+            if t.has_heads(doc_ref).await {
+                return false;
+            }
+            i += 1;
+        }
+    }
+
+    true
+}
+
 pub fn ref_of(doc: &Automerge, id: SedimentreeId) -> DocumentRef {
     DocumentRef::new(id, doc.get_heads().into())
 }
@@ -169,11 +218,10 @@ pub enum TestError {
     DidNotQuiesce,
 }
 
-pub async fn quiessence_reached(peers: &PeerSet) -> Result<(), TestError> {
+pub async fn quiessence_reached(peers: &PeerSet, timeout: u64) -> Result<(), TestError> {
     const POLL_TIME: u64 = 200;
-    const TIMEOUT: u64 = 20000;
 
-    let mut time = TIMEOUT;
+    let mut time = timeout;
     loop {
         let ops_before: Vec<usize> = peers.iter().map(|t| t.sync_count()).collect();
         tokio::time::sleep(Duration::from_millis(POLL_TIME)).await;
