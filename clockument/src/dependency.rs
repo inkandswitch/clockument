@@ -62,13 +62,13 @@ use automerge::Automerge;
 use crate::heads::Heads;
 
 /// A set of [Claimant]s for a particular clockument heads.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct Claims(pub HashSet<Claimant>);
 
 /// A claimant for a clockument says "I claim that I have the clockument at least at heads XYZ."
 /// A dependency is claimed when a data source thinks they should have it,
 /// i.e. has a clockument with heads that require it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Claimant {
     /// We claim it ourselves -- we have the clockument at the desired state in our local storage, and
     /// therefore we *should* have the dependencies.
@@ -281,7 +281,7 @@ async fn reconcile_dependency<
     if !found {
         while let Some(peer) = peers_remaining.pop() {
             // TODO: can we check the RemoteHeads here to check the result?
-            let result = syncer.sync(Some(peer), id).await;
+            let result = syncer.sync(peer, id).await;
             match result {
                 // The sync succeeded
                 Ok(_) => {
@@ -339,7 +339,7 @@ async fn reconcile_dependency<
             .cloned()
             .collect();
         for peer in remaining_peers {
-            match syncer.sync(Some(peer), id).await {
+            match syncer.sync(peer, id).await {
                 Ok(_) => {
                     // TODO: I'm assuming that any success is a successful upsync.
                     // Can we check the RemoteHeads here to check the result?

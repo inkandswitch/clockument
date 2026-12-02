@@ -9,515 +9,50 @@ use std::{
 
 use async_trait::async_trait;
 use automerge::{
-    ActorId, Automerge, ChangeHash,
+    ActorId, Automerge, ChangeHash, Prop, ReadDoc,
     transaction::{Transactable, Transaction},
 };
 use autosurgeon::{Hydrate, Reconcile};
 use clockument::{
-    coordinator::{Clockument, ClockumentCoordinator, ClockumentError, PersistenceId},
     dependency::{DependencyResolver, MaterializationCache},
     document_ref::DocumentRef,
-    gated_storage::{ClockumentIdentifier, GatedStorage},
+    gated_storage::{ClockumentIdentification, ClockumentIdentifier, GatedStorage},
     heads::Heads,
-    persistence::{NegligenceDecision, PersistenceError, PersistenceTarget},
 };
 use futures::{StreamExt, stream::BoxStream};
 use indextree::{Arena, NodeEdge};
 use rand::Rng;
 use rstest::{fixture, rstest};
-use sedimentree_core::id::SedimentreeId;
-use subduction_core::storage::memory::MemoryStorage;
+use sedimentree_core::{blob::Blob, id::SedimentreeId};
+use subduction_core::{
+    minimized_tree_store::memory::MemoryMinimizedTreeStore,
+    storage::memory::{MemoryStorage, MemoryStorageError},
+};
 use thiserror::Error;
 use tokio::sync::{Barrier, Mutex, RwLock, broadcast, watch};
 use tokio_stream::wrappers::BroadcastStream;
 
-fn generate_sedimentree_id() -> SedimentreeId {
-    let mut id = [0u8; 32];
-    rand::rng().fill_bytes(id.as_mut_slice());
-    let id = SedimentreeId::from_bytes(id);
-    id
-}
+use crate::common::fixture::{DocumentData, GatedDynStorage, Peer, StorageMode};
 
-#[derive(Debug, Default, Clone, Copy)]
-enum FailureMode {
-    #[default]
-    None,
-    Hang,
-    Fail,
-}
+mod common;
 
-struct TestIdentifier {}
-
-impl ClockumentIdentifier for TestIdentifier {
-    fn size_limit(&self) -> usize {
-        99999usize
-    }
-
-    fn identify(
-        &self,
-        tx: &Transaction<'_>,
-    ) -> clockument::gated_storage::ClockumentIdentification {
-        todo!()
-    }
-}
-
-struct MaterializationStore {}
-
-#[async_trait]
-impl MaterializationCache for MaterializationStore {
-    async fn materialize_document(
-        &self,
-        id: SedimentreeId,
-    ) -> Result<Option<Arc<Automerge>>, Self::Error> {
-    }
-
-    /// One-way put from Sedimentree storage into the store.
-    /// Inserts the other way should be controlled from the user and use Subduction.insert().
-    /// This is called whenever data is inserted into the SedimentreeStorage, to ensure both versions remain in-sync.
-    /// This should only return once the put is actually complete (and has_heads will resolve true, etc.)
-    async fn put_from_sedimentree_storage<S: Storage<Sendable>>(
-        &self,
-        id: SedimentreeId,
-        storage: Arc<S>,
-    ) -> Result<(), Self::Error> {
-    }
-
-    async fn has_heads(&self, id: SedimentreeId, heads: &Heads) -> Result<bool, Self::Error> {}
-
-    async fn size(&self, id: SedimentreeId) -> Result<usize, Self::Error> {
-        Ok(0)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct TransientTarget {
-    ping: Duration,
-    data: Arc<RwLock<HashMap<SedimentreeId, Automerge>>>,
-    storage: GatedStorage<MemoryStorage, TestIdentifier>,
-    // stuck: Arc<Mutex<HashSet<SedimentreeId>>>,
-
-    // heads_tx: broadcast::Sender<DocumentRef>,
-
-    // op_count: Arc<AtomicUsize>,
-
-    // stuck_tx: watch::Sender<()>,
-
-    // fail_put: Arc<std::sync::Mutex<FailureMode>>,
-    // fail_get: Arc<std::sync::Mutex<FailureMode>>,
-    // fail_has: Arc<std::sync::Mutex<FailureMode>>,
-}
-
-impl TransientTarget {
-    fn new(ping: Duration) -> Arc<Self> {
-        let (heads_tx, _) = broadcast::channel(2048);
-        let (stuck_tx, _) = watch::channel(());
-        Arc::new(Self {
-            ping,
-            data: Default::default(),
-            stuck: Default::default(),
-            heads_tx,
-            op_count: Default::default(),
-            stuck_tx,
-            fail_put: Default::default(),
-            fail_get: Default::default(),
-            fail_has: Default::default(),
-        })
-    }
-
-    fn set_fail_put(&self, mode: FailureMode) {
-        let mut v = self.fail_put.lock().unwrap();
-        *v = mode;
-    }
-
-    fn set_fail_get(&self, mode: FailureMode) {
-        let mut v = self.fail_get.lock().unwrap();
-        *v = mode;
-    }
-
-    fn set_fail_has(&self, mode: FailureMode) {
-        let mut v = self.fail_has.lock().unwrap();
-        *v = mode;
-    }
-
-    /// Stop the [SedimentreeId] from being propagated.
-    /// This is useful when tests need to ensure sync doesn't occur
-    /// before we can check conditions.
-    async fn stick(&self, id: SedimentreeId) {
-        let mut st = self.stuck.lock().await;
-        if st.insert(id) {
-            self.stuck_tx.send_replace(());
-        }
-    }
-
-    /// Un-stop the [SedimentreeId] from being propagated.
-    #[allow(unused)]
-    async fn unstick(&self, id: SedimentreeId) {
-        let mut st = self.stuck.lock().await;
-        if st.remove(&id) {
-            self.stuck_tx.send_replace(());
-        }
-    }
-
-    async fn stuck_guard(&self, id: SedimentreeId) {
-        let mut rx = self.stuck_tx.subscribe();
-        while {
-            let st = self.stuck.lock().await;
-            st.contains(&id)
-        } {
-            let _ = rx.changed().await;
-        }
-    }
-
-    fn heads_exist(doc: &Automerge, heads: &Heads) -> bool {
-        // Every supplied hash must be a change in the document.
-        if heads
-            .iter()
-            .any(|h| doc.get_change_meta_by_hash(h).is_none())
-        {
-            return false;
-        }
-
-        // TODO: ensure no shared ancestry?
-
-        true
-    }
-
-    async fn get_fast(&self, id: SedimentreeId) -> Result<Automerge, PersistenceError> {
-        self.op_count.fetch_add(1, Ordering::Relaxed);
-        self.stuck_guard(id).await;
-        let data = self.data.read().await;
-        let d = data.get(&id).ok_or(PersistenceError::NotFound(id))?;
-        Ok(d.clone())
-    }
-
-    async fn fail(mode: FailureMode) -> Result<(), PersistenceError> {
-        match mode {
-            FailureMode::None => {}
-            FailureMode::Hang => std::future::pending::<()>().await,
-            FailureMode::Fail => return Err(PersistenceError::Other("simulated error".into())),
-        }
-        Ok(())
-    }
-}
-
-// TODO: Design a set of tests intended for testing PersistenceTarget methods for expected properties.
-#[async_trait]
-impl PersistenceTarget for TransientTarget {
-    async fn put(&self, id: SedimentreeId, doc: Automerge) -> Result<(), PersistenceError> {
-        let mode = self.fail_put.lock().unwrap().clone();
-        Self::fail(mode).await?;
-
-        self.op_count.fetch_add(1, Ordering::Relaxed);
-        tokio::time::sleep(self.ping).await;
-        self.stuck_guard(id).await;
-
-        let mut data = self.data.write().await;
-        let entry = data.entry(id);
-        let mut doc = doc;
-        let mut modified_heads = None;
-        entry
-            .and_modify(|e| {
-                let heads_before = Heads::from(e.get_heads());
-                let res = e.merge(&mut doc);
-                // todo: handle error
-                let heads_after = Heads::from(res.unwrap());
-                if heads_before != heads_after {
-                    modified_heads = Some(heads_after);
-                }
-            })
-            .or_insert_with(|| {
-                modified_heads = Some(Heads::from(doc.get_heads()));
-                doc.clone()
-            });
-
-        // TODO: Are there cases where it persists, and is available via get,
-        // but this method hasn't returned yet where the sync can break? I don't think so...
-
-        if let Some(heads) = modified_heads {
-            let _ = self.heads_tx.send(DocumentRef::new(id, heads));
-        }
-        Ok(())
-    }
-
-    async fn has(&self, doc_ref: &DocumentRef) -> Result<bool, PersistenceError> {
-        let mode = self.fail_has.lock().unwrap().clone();
-        Self::fail(mode).await?;
-
-        // println!("HAS: {doc_ref:?}");
-        self.op_count.fetch_add(1, Ordering::Relaxed);
-        // tokio::time::sleep(self.ping).await;
-
-        self.stuck_guard(doc_ref.id()).await;
-
-        let data = self.data.read().await;
-
-        if let Some(doc) = data.get(&doc_ref.id()) {
-            // println!("HAS DOC {}, heads {:?}", doc_ref.id, doc.get_heads());
-            if Self::heads_exist(doc, doc_ref.heads()) {
-                // println!("HAS HEADS {}", doc_ref.id);
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    async fn get(&self, id: SedimentreeId) -> Result<Automerge, PersistenceError> {
-        let mode = self.fail_get.lock().unwrap().clone();
-        Self::fail(mode).await?;
-
-        self.op_count.fetch_add(1, Ordering::Relaxed);
-        tokio::time::sleep(self.ping).await;
-        self.stuck_guard(id).await;
-        let data = self.data.read().await;
-        let d = data.get(&id).ok_or(PersistenceError::NotFound(id))?;
-        Ok(d.clone().with_actor(ActorId::random()))
-    }
-
-    fn new_heads(&self) -> BoxStream<'static, DocumentRef> {
-        self.op_count.fetch_add(1, Ordering::Relaxed);
-        let str = BroadcastStream::new(self.heads_tx.subscribe());
-        let str = str.filter_map(async |r| r.ok());
-        str.boxed()
-    }
-}
-
-/// The test is run with a variety of different setups.
-enum TargetSetup {
-    DiskOnly,
-    DiskAndServer,
-    DiskAndTwoPeers,
-}
-
-enum ClockumentConfig {
-    RootOnly,
-    ShallowNested {
-        dependencies: usize,
-    },
-    DeeplyNested {
-        levels: usize,
-        branching_factor: usize,
-    },
-}
-
-#[derive(Hydrate, Reconcile)]
-struct DocumentData {
-    deps: Vec<DocumentRef>,
-    data: u32,
-}
-
-impl DocumentData {
-    fn touch(tx: &mut Transaction) {
-        let mut this: Self = autosurgeon::hydrate(tx).expect("hydrate failure");
-        this.data += 1;
-        autosurgeon::reconcile(tx, this).expect("reconcile failure");
-    }
-}
-
-#[derive(Debug)]
-struct ClockumentDatabase {
-    docs: HashMap<SedimentreeId, Automerge>,
-    decision: NegligenceDecision,
-}
-
-impl DependencyResolver for ClockumentDatabase {
-    fn get_dependencies(&self, tx: &Transaction) -> HashSet<DocumentRef> {
-        let data: DocumentData = autosurgeon::hydrate(tx).unwrap();
-        data.deps.into_iter().collect()
-    }
-
-    fn negligence(&self, _clockument_id: SedimentreeId) -> NegligenceDecision {
-        self.decision
-    }
-}
-
-impl ClockumentDatabase {
-    fn new(decision: NegligenceDecision) -> Self {
-        Self {
-            docs: Default::default(),
-            decision,
-        }
-    }
-    fn make(&mut self, dependencies: Vec<DocumentRef>) -> DocumentRef {
-        let mut doc = Automerge::new();
-        let id = generate_sedimentree_id();
-        let mut tx = doc.transaction();
-        let _ = autosurgeon::reconcile(
-            &mut tx,
-            DocumentData {
-                data: 0,
-                deps: dependencies,
-            },
-        );
-        let _ = tx.commit();
-        let r = DocumentRef::new(id, doc.get_heads().into());
-        self.docs.insert(id, doc);
-        r
-    }
-}
-
-async fn setup_clockument(config: ClockumentConfig) -> (Clockument, Arc<ClockumentDatabase>) {
-    let mut db = ClockumentDatabase::new(NegligenceDecision::Propagate);
-    let root = match config {
-        ClockumentConfig::RootOnly => db.make(Vec::new()).id(),
-        ClockumentConfig::ShallowNested { dependencies } => {
-            let mut deps = Vec::new();
-            for _ in 0..dependencies {
-                deps.push(db.make(Vec::new()));
-            }
-
-            db.make(deps).id()
-        }
-        ClockumentConfig::DeeplyNested {
-            levels,
-            branching_factor,
-        } => {
-            fn populate_node(
-                level: usize,
-                levels: usize,
-                branching_factor: usize,
-                db: &mut ClockumentDatabase,
-            ) -> DocumentRef {
-                let mut deps = Vec::new();
-                if level < levels {
-                    for _ in 0..branching_factor {
-                        deps.push(populate_node(level + 1, levels, branching_factor, db));
-                    }
-                }
-                db.make(deps)
-            }
-
-            populate_node(0, levels, branching_factor, &mut db).id()
-        }
-    };
-
-    let db = Arc::new(db);
-    (Clockument::new(root, db.clone(), None), db)
-}
-
-type TargetSet = Vec<Arc<TransientTarget>>;
-
-fn make_target_set(setup: TargetSetup) -> TargetSet {
-    match setup {
-        TargetSetup::DiskOnly => vec![TransientTarget::new(Duration::ZERO)],
-        TargetSetup::DiskAndServer => vec![
-            TransientTarget::new(Duration::ZERO),
-            TransientTarget::new(Duration::from_millis(20)),
-        ],
-        TargetSetup::DiskAndTwoPeers => vec![
-            TransientTarget::new(Duration::ZERO),
-            TransientTarget::new(Duration::from_millis(20)),
-            TransientTarget::new(Duration::from_millis(20)),
-        ],
-    }
-}
-
-async fn add_targets(
-    coordinator: &ClockumentCoordinator,
-    targets: &TargetSet,
-) -> Vec<PersistenceId> {
-    let mut out = Vec::new();
-    for target in targets {
-        out.push(
-            coordinator
-                .add_persistence(target.clone())
-                .await
-                .expect("target add failed"),
-        );
-    }
-    out
-}
-
-async fn check_synced(targets: &TargetSet, docs: &ClockumentDatabase) {
-    for (id, doc) in &docs.docs {
-        let doc_ref = DocumentRef::new(*id, doc.get_heads().into());
-        for target in targets {
-            assert!(
-                target.has(&doc_ref).await.expect("has shouldn't fail"),
-                "target should have the document"
-            );
-        }
-    }
-}
-
-async fn all_have(targets: &TargetSet, doc_ref: &DocumentRef) -> bool {
-    for t in targets {
-        if !t.has(doc_ref).await.expect("has shouldn't fail") {
-            return false;
-        }
-    }
-    true
-}
-
-async fn none_have(targets: &TargetSet, doc_ref: &DocumentRef) -> bool {
-    for t in targets {
-        if t.has(doc_ref).await.expect("has shouldn't fail") {
-            return false;
-        }
-    }
-    true
-}
-
-fn ref_of(doc: &Automerge, id: SedimentreeId) -> DocumentRef {
-    DocumentRef::new(id, doc.get_heads().into())
-}
-
-#[derive(Error, Debug)]
-enum TestError {
-    #[error("workers did not reach quiessence in the time provided")]
-    DidNotQuiesce,
-}
-
-async fn quiessence_reached(target_set: &TargetSet) -> Result<(), TestError> {
-    const POLL_TIME: u64 = 200;
-    const TIMEOUT: u64 = 20000;
-
-    let mut time = TIMEOUT;
-    loop {
-        let ops_before: Vec<usize> = target_set
-            .iter()
-            .map(|t| t.op_count.load(Ordering::Relaxed))
-            .collect();
-        tokio::time::sleep(Duration::from_millis(POLL_TIME)).await;
-        time -= POLL_TIME;
-        let ops_after: Vec<usize> = target_set
-            .iter()
-            .map(|t| t.op_count.load(Ordering::Relaxed))
-            .collect();
-        if ops_before == ops_after {
-            return Ok(());
-        }
-        if time <= 0 {
-            return Err(TestError::DidNotQuiesce);
-        }
-    }
-}
-
-#[fixture]
-fn tracing() {
-    use tracing_subscriber::fmt::format::FmtSpan;
-
-    let _ = tracing_subscriber::fmt()
-        .with_test_writer()
-        .with_span_events(FmtSpan::CLOSE)
-        .with_max_level(::tracing::Level::INFO)
-        .try_init();
-}
+// Tests
 
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
-#[case(ClockumentConfig::RootOnly, TargetSetup::DiskOnly)]
-#[case(ClockumentConfig::RootOnly, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::RootOnly, TargetSetup::DiskAndTwoPeers)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskOnly)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndTwoPeers)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskOnly)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::RootOnly, NetworkSetup::DiskOnly)]
+#[case(ClockumentConfig::RootOnly, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::RootOnly, NetworkSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskOnly)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskOnly)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndTwoPeers)]
 async fn root_clockument_waits_to_persist(
     _tracing: (),
     #[case] config: ClockumentConfig,
-    #[case] target_setup: TargetSetup,
+    #[case] target_setup: NetworkSetup,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let set = make_target_set(target_setup);
     let (clockument, data) = setup_clockument(config).await;
@@ -560,19 +95,19 @@ async fn root_clockument_waits_to_persist(
 
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
-#[case(ClockumentConfig::RootOnly, TargetSetup::DiskOnly)]
-#[case(ClockumentConfig::RootOnly, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::RootOnly, TargetSetup::DiskAndTwoPeers)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskOnly)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndTwoPeers)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskOnly)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::RootOnly, NetworkSetup::DiskOnly)]
+#[case(ClockumentConfig::RootOnly, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::RootOnly, NetworkSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskOnly)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskOnly)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndTwoPeers)]
 async fn loads_from_existing_persistence(
     _tracing: (),
     #[case] config: ClockumentConfig,
-    #[case] target_setup: TargetSetup,
+    #[case] target_setup: NetworkSetup,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use clockument::coordinator::ClockumentCoordinator;
 
@@ -604,16 +139,16 @@ async fn loads_from_existing_persistence(
 
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
-#[case(ClockumentConfig::RootOnly, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::RootOnly, TargetSetup::DiskAndTwoPeers)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndTwoPeers)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::RootOnly, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::RootOnly, NetworkSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndTwoPeers)]
 async fn newly_added_target_catches_up(
     _tracing: (),
     #[case] config: ClockumentConfig,
-    #[case] target_setup: TargetSetup,
+    #[case] target_setup: NetworkSetup,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (clockument, data) = setup_clockument(config).await;
 
@@ -648,16 +183,16 @@ async fn newly_added_target_catches_up(
 
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskOnly)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndTwoPeers)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskOnly)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskOnly)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskOnly)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndTwoPeers)]
 async fn heads_ready_waits_for_delayed_persistence(
     _tracing: (),
     #[case] config: ClockumentConfig,
-    #[case] target_setup: TargetSetup,
+    #[case] target_setup: NetworkSetup,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (clockument, data) = setup_clockument(config).await;
     let set = make_target_set(target_setup);
@@ -752,16 +287,16 @@ async fn removed_target_causes_heads_ready_to_fail(
 
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
-#[case(ClockumentConfig::RootOnly, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::RootOnly, TargetSetup::DiskAndTwoPeers)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndTwoPeers)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::RootOnly, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::RootOnly, NetworkSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndTwoPeers)]
 async fn negligence_propagates_missing_dependency(
     _tracing: (),
     #[case] config: ClockumentConfig,
-    #[case] target_setup: TargetSetup,
+    #[case] target_setup: NetworkSetup,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (clockument, data) = setup_clockument(config).await;
     let set = make_target_set(target_setup);
@@ -789,14 +324,14 @@ async fn negligence_propagates_missing_dependency(
 
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndTwoPeers)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndTwoPeers)]
 async fn negligence_can_recover(
     _tracing: (),
     #[case] config: ClockumentConfig,
-    #[case] target_setup: TargetSetup,
+    #[case] target_setup: NetworkSetup,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (clockument, data) = setup_clockument(config).await;
     let set = make_target_set(target_setup);
@@ -837,7 +372,7 @@ async fn transact_persists_changes(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (clockument, data) = setup_clockument(ClockumentConfig::RootOnly).await;
     let target = TransientTarget::new(Duration::ZERO);
-    let set: TargetSet = vec![target.clone()];
+    let set: PeerSet = vec![target.clone()];
     let coordinator = ClockumentCoordinator::new(clockument.clone());
     let ids = add_targets(&coordinator, &set).await;
 
@@ -875,16 +410,16 @@ async fn transact_persists_changes(
 
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskOnly)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndTwoPeers)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskOnly)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskOnly)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskOnly)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndTwoPeers)]
 async fn multidoc_transact_propagates(
     _tracing: (),
     #[case] config: ClockumentConfig,
-    #[case] target_setup: TargetSetup,
+    #[case] target_setup: NetworkSetup,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let set = make_target_set(target_setup);
     let (clockument, data) = setup_clockument(config).await;
@@ -997,7 +532,7 @@ async fn transact_at_unknown_heads_returns_error(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (clockument, data) = setup_clockument(ClockumentConfig::RootOnly).await;
     let target = TransientTarget::new(Duration::ZERO);
-    let set: TargetSet = vec![target.clone()];
+    let set: PeerSet = vec![target.clone()];
     let coordinator = ClockumentCoordinator::new(clockument.clone());
     let ids = add_targets(&coordinator, &set).await;
 
@@ -1040,7 +575,7 @@ async fn root_waits_for_dependency_at_exact_heads(
     let target = TransientTarget::new(Duration::ZERO);
     target.put(dep_1.id(), dep_doc_1).await?;
 
-    let set: TargetSet = vec![target.clone()];
+    let set: PeerSet = vec![target.clone()];
     let clockument = Clockument::new(root.id(), Arc::new(db), None);
     let coordinator = ClockumentCoordinator::new(clockument.clone());
     let _ = add_targets(&coordinator, &set).await;
@@ -1200,7 +735,7 @@ async fn heads_ready_fails_on_target_removed(
 
 /// Heads of every known document on every target, so tests can assert "nothing changed".
 async fn head_snapshot(
-    targets: &TargetSet,
+    targets: &PeerSet,
     data: &ClockumentDatabase,
 ) -> HashMap<(usize, SedimentreeId), Heads> {
     let mut out = HashMap::new();
@@ -1232,12 +767,12 @@ async fn barrier_touch(
 
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
-#[case(TargetSetup::DiskOnly)]
-#[case(TargetSetup::DiskAndServer)]
-#[case(TargetSetup::DiskAndTwoPeers)]
+#[case(NetworkSetup::DiskOnly)]
+#[case(NetworkSetup::DiskAndServer)]
+#[case(NetworkSetup::DiskAndTwoPeers)]
 async fn standalone_document_persists_without_root(
     _tracing: (),
-    #[case] target_setup: TargetSetup,
+    #[case] target_setup: NetworkSetup,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let set = make_target_set(target_setup);
     let (clockument, data) =
@@ -1266,16 +801,16 @@ async fn standalone_document_persists_without_root(
 
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskOnly)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndTwoPeers)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskOnly)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskOnly)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskOnly)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndTwoPeers)]
 async fn dependencies_first_then_root_persists(
     _tracing: (),
     #[case] config: ClockumentConfig,
-    #[case] target_setup: TargetSetup,
+    #[case] target_setup: NetworkSetup,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let set = make_target_set(target_setup);
     let (clockument, data) = setup_clockument(config).await;
@@ -1303,14 +838,14 @@ async fn dependencies_first_then_root_persists(
 
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
-#[case(ClockumentConfig::RootOnly, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndServer)]
-#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, TargetSetup::DiskAndTwoPeers)]
-#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, TargetSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::RootOnly, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndServer)]
+#[case(ClockumentConfig::ShallowNested { dependencies: 5 }, NetworkSetup::DiskAndTwoPeers)]
+#[case(ClockumentConfig::DeeplyNested { levels: 5, branching_factor: 2 }, NetworkSetup::DiskAndTwoPeers)]
 async fn reinserting_same_data_is_idempotent(
     _tracing: (),
     #[case] config: ClockumentConfig,
-    #[case] target_setup: TargetSetup,
+    #[case] target_setup: NetworkSetup,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let set = make_target_set(target_setup);
     let (clockument, data) = setup_clockument(config).await;
@@ -1351,7 +886,7 @@ async fn external_puts_propagate_to_other_targets(
     #[case] config: ClockumentConfig,
     #[case] root_first: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let set = make_target_set(TargetSetup::DiskAndTwoPeers);
+    let set = make_target_set(NetworkSetup::DiskAndTwoPeers);
     let (clockument, data) = setup_clockument(config).await;
     let coordinator = ClockumentCoordinator::new(clockument.clone());
     let _ = add_targets(&coordinator, &set).await;
@@ -1385,7 +920,7 @@ async fn cancelled_pending_insertion_is_dropped(
     let (clockument, data) =
         setup_clockument(ClockumentConfig::ShallowNested { dependencies: 5 }).await;
     let target = TransientTarget::new(Duration::ZERO);
-    let set: TargetSet = vec![target.clone()];
+    let set: PeerSet = vec![target.clone()];
     let coordinator = ClockumentCoordinator::new(clockument.clone());
     let _ = add_targets(&coordinator, &set).await;
 
@@ -1455,7 +990,7 @@ async fn multiple_pending_root_versions_resolve_independently(
     let root_ref_2 = DocumentRef::new(root_1.id(), root_doc_2.get_heads().into());
 
     let target = TransientTarget::new(Duration::ZERO);
-    let set: TargetSet = vec![target.clone()];
+    let set: PeerSet = vec![target.clone()];
     let clockument = Clockument::new(root_1.id(), Arc::new(db), None);
     let coordinator = ClockumentCoordinator::new(clockument.clone());
     let _ = add_targets(&coordinator, &set).await;
@@ -1508,7 +1043,7 @@ async fn root_accepts_dependency_at_ancestor_heads(
     let target = TransientTarget::new(Duration::ZERO);
     target.put(dep_old.id(), dep_doc_new).await?;
 
-    let set: TargetSet = vec![target.clone()];
+    let set: PeerSet = vec![target.clone()];
     let clockument = Clockument::new(root.id(), Arc::new(db), None);
     let coordinator = ClockumentCoordinator::new(clockument.clone());
     let _ = add_targets(&coordinator, &set).await;
@@ -1528,11 +1063,11 @@ async fn root_accepts_dependency_at_ancestor_heads(
 /// This tests the basic "still block sync pls" behavior.
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
-#[case(TargetSetup::DiskOnly)]
-#[case(TargetSetup::DiskAndServer)]
+#[case(NetworkSetup::DiskOnly)]
+#[case(NetworkSetup::DiskAndServer)]
 async fn shared_dependency_blocks_root_until_present(
     _tracing: (),
-    #[case] target_setup: TargetSetup,
+    #[case] target_setup: NetworkSetup,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use clockument::persistence::NegligenceDecision;
 
@@ -1589,7 +1124,7 @@ async fn search_depth_limits_dependency_expansion(
     let target = TransientTarget::new(Duration::ZERO);
     target.put(child.id(), child_doc).await?;
 
-    let set: TargetSet = vec![target.clone()];
+    let set: PeerSet = vec![target.clone()];
     let clockument = Clockument::new(root.id(), Arc::new(db), depth);
     let coordinator = ClockumentCoordinator::new(clockument.clone());
     let _ = add_targets(&coordinator, &set).await;
@@ -1628,7 +1163,7 @@ async fn do_not_propagate_blocks_negligent_source(
         Arc::new(ClockumentDatabase::new(NegligenceDecision::DoNotPropagate)),
         None,
     );
-    let set = make_target_set(TargetSetup::DiskAndServer);
+    let set = make_target_set(NetworkSetup::DiskAndServer);
     let source = set[0].clone();
     let other = set[1].clone();
     let root = data.docs.get(&clockument.id()).unwrap().clone();
@@ -1667,7 +1202,7 @@ async fn do_not_propagate_allows_healthy_source(
         Arc::new(ClockumentDatabase::new(NegligenceDecision::DoNotPropagate)),
         None,
     );
-    let set = make_target_set(TargetSetup::DiskAndTwoPeers);
+    let set = make_target_set(NetworkSetup::DiskAndTwoPeers);
 
     for (id, doc) in &data.docs {
         set[0].put(*id, doc.clone()).await?;
@@ -1688,7 +1223,7 @@ async fn failing_put_does_not_block_other_targets_and_recovers(
     _tracing: (),
     #[case] config: ClockumentConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let set = make_target_set(TargetSetup::DiskAndServer);
+    let set = make_target_set(NetworkSetup::DiskAndServer);
     let healthy = set[0].clone();
     let flaky = set[1].clone();
     let (clockument, data) = setup_clockument(config).await;
@@ -1723,7 +1258,7 @@ async fn failing_put_does_not_block_other_targets_and_recovers(
 async fn removed_target_receives_no_further_writes(
     _tracing: (),
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let set = make_target_set(TargetSetup::DiskAndServer);
+    let set = make_target_set(NetworkSetup::DiskAndServer);
     let (clockument, data) =
         setup_clockument(ClockumentConfig::ShallowNested { dependencies: 5 }).await;
     let coordinator = ClockumentCoordinator::new(clockument.clone());
@@ -1802,7 +1337,7 @@ async fn transact_without_changes_persists_nothing(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (clockument, data) = setup_clockument(ClockumentConfig::RootOnly).await;
     let target = TransientTarget::new(Duration::ZERO);
-    let set: TargetSet = vec![target.clone()];
+    let set: PeerSet = vec![target.clone()];
     let coordinator = ClockumentCoordinator::new(clockument.clone());
     let ids = add_targets(&coordinator, &set).await;
 
@@ -1849,11 +1384,11 @@ async fn transact_without_changes_persists_nothing(
 
 #[tokio::test(flavor = "multi_thread")]
 #[rstest]
-#[case(TargetSetup::DiskOnly)]
-#[case(TargetSetup::DiskAndServer)]
+#[case(NetworkSetup::DiskOnly)]
+#[case(NetworkSetup::DiskAndServer)]
 async fn concurrent_transacts_diverge_then_merge(
     _tracing: (),
-    #[case] target_setup: TargetSetup,
+    #[case] target_setup: NetworkSetup,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use tokio::sync::Barrier;
 

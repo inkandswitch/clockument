@@ -29,28 +29,14 @@ use crate::{
     heads::Heads,
 };
 
-// TODO (Biggest one): We need to tell the next layer up that ops have happend, once they happen.
-//
-// Sedimentree storage (RedbStorage)
-//         |
-// GatedStorage- Need to tell custom MTS that ops happened when we push to redbstorage (call merge), otherwise noop
-//         |
-// (Gated) Minimized tree store - call merge() on this!!!
-//         |
-// Subduction
-//         |
-// User
-
-// Then, we need to adjust our assumptions to make DocumentStore a cache layer. Sedimentree storage
-// is canonical!
-
+/// The result of a clockument identification.
+/// NOTE: Clockuments must have *always been* clockuments *from birth* -- and vice versa for non-clockuments.
+/// If we need documents that MAY become clockuments, we need a "NotYet" categorization,
+/// but that is too complicated for now. Just assume that we can always guarantee to properly identify clockuments.
 pub enum ClockumentIdentification {
     /// We have confirmed explicitly that this IS a clockument and always will be.
     Yes,
-    /// This is not a clockument at the moment, but might become one later. This is usually the case
-    /// for young documents that have yet to have metadata attached, or docs from a strange unknown source.
-    NotYet,
-    /// We have explicitly confirmed that this is *not* a Clockument, and will *never* be a Clockument.
+    /// We have confirmed that this is NOT a clockument and never will be.
     No,
 }
 
@@ -62,7 +48,7 @@ pub trait ClockumentIdentifier: Send + Sync + 'static {
 #[async_trait]
 pub trait DocumentSyncer: Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
-    /// Sync the document. This should be basically [Subduction::sync]. If peer is None, sync with all peers.
+    /// Sync the document. This should be basically [Subduction::sync].
     /// This should only return once we're sure that our local Sedimentree storage state has been replicated
     /// with the peer.
     /// Note that this is only able to be greedily called on dependencies, NOT clockuments. For clockuments,
@@ -70,9 +56,9 @@ pub trait DocumentSyncer: Send + Sync + 'static {
     /// inserting into storage.
     async fn sync(
         &self,
-        peer: Option<PeerId>,
+        peer: PeerId,
         document: SedimentreeId,
-    ) -> Result<RemoteHeads, Self::Error>;
+    ) -> Result<Vec<CommitId>, Self::Error>;
 
     async fn peers(&self) -> HashSet<PeerId>;
 }
@@ -178,7 +164,7 @@ impl CommandBuffer {
 /// unless there's no possible way it could be a clockument). Instead, call [GatedStorage::request_sync]. The reason is, all dependencies
 /// may not be uploaded to the peer yet.
 ///
-///
+#[derive(Debug)]
 pub struct GatedStorage<
     InnerStorage: Storage<Sendable>,
     Identifier: ClockumentIdentifier,
@@ -190,6 +176,41 @@ pub struct GatedStorage<
     inner: GatedStorageInner<InnerStorage, Identifier, Cache, Syncer, Resolver, MinimizedStore>,
 }
 
+impl<
+    InnerStorage: Storage<Sendable>,
+    Identifier: ClockumentIdentifier,
+    Cache: MaterializationCache,
+    Syncer: DocumentSyncer,
+    Resolver: DependencyResolver,
+    MinimizedStore: MinimizedTreeStore<future_form::Sendable> + Send + Sync + 'static,
+> GatedStorage<InnerStorage, Identifier, Cache, Syncer, Resolver, MinimizedStore>
+{
+    pub fn new(
+        inner_storage: Arc<InnerStorage>,
+        clockument_identifier: Arc<Identifier>,
+        cache: Arc<Cache>,
+        syncer: Arc<Syncer>,
+        dependency_resolver: Arc<Resolver>,
+        minimized_store: Arc<MinimizedStore>,
+    ) -> Self {
+        Self {
+            inner: GatedStorageInner {
+                inner_storage,
+                is_clockument_cache: Default::default(),
+                clockument_identifier,
+                cache,
+                dependency_resolver,
+                syncer,
+                minimized_store,
+                sedimentree_locks: Default::default(),
+                claims: Default::default(),
+            },
+        }
+    }
+}
+
+// TODO: do we actually want to arc these? I don't think so, we probably arc inner instead
+#[derive(Debug)]
 struct GatedStorageInner<
     InnerStorage: Storage<Sendable>,
     Identifier: ClockumentIdentifier,
@@ -205,6 +226,10 @@ struct GatedStorageInner<
     dependency_resolver: Arc<Resolver>,
     syncer: Arc<Syncer>,
     minimized_store: Arc<MinimizedStore>,
+
+    // Limits concurrency for simultaneous writes on docs.
+    // This makes sure that we're accurately tracking our heads_before/heads_after.
+    sedimentree_locks: Arc<std::sync::Mutex<HashMap<SedimentreeId, Arc<tokio::sync::Mutex<()>>>>>,
 
     // Identifies which peers have claimed to have which heads. Monotonically increasing.
     // Allows us to check claims against actual presence: a pending insertion is only discarded if
@@ -230,6 +255,7 @@ impl<
             cache: (&self.cache).clone(),
             dependency_resolver: (&self.dependency_resolver).clone(),
             syncer: (&self.syncer).clone(),
+            sedimentree_locks: self.sedimentree_locks.clone(),
             claims: self.claims.clone(),
             minimized_store: (&self.minimized_store).clone(),
         }
@@ -261,6 +287,19 @@ impl<
     MinimizedStore: MinimizedTreeStore<future_form::Sendable> + Send + Sync + 'static,
 > GatedStorageInner<InnerStorage, Identifier, Cache, Syncer, Resolver, MinimizedStore>
 {
+    async fn lock_sedimentree(&self, id: SedimentreeId) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut outer = self
+                .sedimentree_locks
+                .lock()
+                .expect("someone else panicked");
+
+            outer.entry(id).or_default().clone()
+        };
+
+        lock.lock_owned().await
+    }
+
     // TODO: Very very important. Explicitly lock clockuments while this is happening...
     async fn apply_commands(
         &self,
@@ -451,12 +490,15 @@ impl<
     MinimizedStore: MinimizedTreeStore<future_form::Sendable> + Send + Sync + 'static,
 > GatedStorage<InnerStorage, Identifier, Cache, Syncer, Resolver, MinimizedStore>
 {
-    // TODO: Very very important. Some API to explicitly lock clockuments while this is happening...
     async fn try_op(
         &self,
         id: SedimentreeId,
         command: Command,
     ) -> Result<(), GatedStorageError<InnerStorage::Error, Cache::Error>> {
+        // Explicitly lock the document.
+        // This ensures that data doesn't change under our feet while we're deciding what to do.
+        let _lock = self.inner.lock_sedimentree(id).await;
+
         let command_buffer = CommandBuffer {
             commands: vec![command],
         };
@@ -501,10 +543,10 @@ impl<
             }
         };
 
-        let mut notyet = false;
         let is_clockument = match is_clockument {
             Some(c) => c,
-            // Our size check passed, and the cache missed, so do the slow clockument identification
+            // Our size check passed, and the cache missed, so do the slow clockument identification.
+            // We only ever have to do this once.
             None => {
                 let (mut existing_doc, heads_before) = self
                     .inner
@@ -530,13 +572,6 @@ impl<
                         clocks.insert(id, true);
                         true
                     }
-                    // For clockuments we're unsure of, we treat it as false _for now_, but
-                    // we need to re-check on future fragments. For these heads, though, we're allowed
-                    // to greedily sync.
-                    ClockumentIdentification::NotYet => {
-                        notyet = true;
-                        false
-                    }
                     ClockumentIdentification::No => {
                         let mut clocks = self
                             .inner
@@ -559,38 +594,29 @@ impl<
             // We spawn it off so that local dep insertions aren't blocked by syncing.
             // Lots of these might get spawned off even if it's not required -- that's kind of annoying but I think OK.
             // TODO: Implement some sort of cache mode to Syncer -- here, we only care about syncing *up*,
-            if !notyet {
+            for peer in self.inner.syncer.peers().await {
                 let syncer = self.inner.syncer.clone();
                 tokio::task::spawn(async move {
-                    let _ = syncer.sync(None, id).await;
+                    let _ = syncer.sync(peer, id).await;
                 });
             }
         } else {
-            self.add_to_cache(id, command_buffer).await?;
+            // This IS a clockument so we have to consider holding it in our cache
+            let (doc, heads_before) = self
+                .inner
+                .materialize_and_apply_buffer(id, &command_buffer)
+                .await?;
+
+            // If our heads didn't change, we don't have to do anything, actually. Just apply the buffer.
+            if heads_before == Heads::from(doc.get_heads()) {
+                self.inner.apply_commands(id, command_buffer).await?;
+                return Ok(());
+            }
+
+            // Ok, so our heads did change. We have to enqueue a sync.
+            self.enqueue_flush(id, heads_before, Arc::new(doc), command_buffer)
+                .await;
         }
-        Ok(())
-    }
-
-    async fn add_to_cache(
-        &self,
-        id: SedimentreeId,
-        command_buffer: CommandBuffer,
-    ) -> Result<(), GatedStorageError<InnerStorage::Error, Cache::Error>> {
-        let (doc, heads_before) = self
-            .inner
-            .materialize_and_apply_buffer(id, &command_buffer)
-            .await?;
-
-        // If our heads didn't change, we don't have to do anything, actually. Just apply the buffer.
-        if heads_before == Heads::from(doc.get_heads()) {
-            self.inner.apply_commands(id, command_buffer).await?;
-            return Ok(());
-        }
-
-        // Ok, so our heads did change. We have to enqueue a sync.
-        self.enqueue_flush(id, heads_before, Arc::new(doc), command_buffer)
-            .await;
-
         Ok(())
     }
 
@@ -709,6 +735,11 @@ impl<
             // The reverse is not true; users need to explicitly insert into Automerge storage first, then Subduction, for new data.
 
             // 2pc: Commit phase
+
+            // Pretty sure we're OK to only lock during the apply...
+            // None of the previous code in this method materializes the root clockument, since it's
+            // passed into the method.
+            let _lock = inner.lock_sedimentree(id).await;
             match inner.apply_commands(id, commands).await {
                 Ok(()) => (),
                 // TODO: What do we actually want to do in case of error?
@@ -717,6 +748,7 @@ impl<
                     return;
                 }
             }
+            drop(_lock);
 
             // After we apply the commands, we have a local claim to the heads.
             {
@@ -743,10 +775,10 @@ impl<
                 // Since we've received a sync message back, the peer has claimed that any newly inserted data
                 // exists at a certain heads. So, we add them to the claims for later use.
                 // If new data is here, it'll get stuck in a pending clockument insertion so it's not claimed locally yet.
-                let claimed_heads = inner.syncer.sync(Some(peer), id).await;
+                let claimed_heads = inner.syncer.sync(peer, id).await;
                 if let Ok(heads) = claimed_heads {
                     let mut claims = inner.claims.lock().expect("someone else panicked");
-                    for head in heads.heads {
+                    for head in heads {
                         let claims = claims.entry(head).or_default();
                         claims.0.insert(Claimant::Remote(peer));
                     }
