@@ -11,7 +11,7 @@ use crate::heads::Heads;
 
 // newtype this just to implement hydrate/reconcile
 #[derive(Clone, Debug, Copy, PartialEq, Eq, Hash)]
-struct DocumentId(SedimentreeId);
+pub struct DocumentId(SedimentreeId);
 
 impl Hydrate for DocumentId {
     fn hydrate_bytes(bytes: &[u8]) -> Result<Self, autosurgeon::HydrateError> {
