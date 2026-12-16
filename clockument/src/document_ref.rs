@@ -4,14 +4,22 @@ use autosurgeon::{
     hydrate_key,
     reconcile::{LoadKey, MapReconciler, NoKey},
 };
-use sedimentree_core::id::SedimentreeId;
-use std::fmt::Display;
+use sedimentree_core::id::{BadSedimentreeId, SedimentreeId};
+use std::{fmt::Display, str::FromStr};
 
 use crate::heads::Heads;
 
 // newtype this just to implement hydrate/reconcile
 #[derive(Clone, Debug, Copy, PartialEq, Eq, Hash)]
 pub struct DocumentId(SedimentreeId);
+
+impl FromStr for DocumentId {
+    type Err = BadSedimentreeId;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(SedimentreeId::from_str(s)?))
+    }
+}
 
 impl Hydrate for DocumentId {
     fn hydrate_bytes(bytes: &[u8]) -> Result<Self, autosurgeon::HydrateError> {
