@@ -13,7 +13,6 @@ use sedimentree_core::{
     fragment::Fragment,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
-    sedimentree::Sedimentree,
 };
 use subduction_core::{
     minimized_tree_store::MinimizedTreeStore, peer::id::PeerId, storage::traits::Storage,

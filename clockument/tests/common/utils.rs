@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use automerge::Automerge;
-use clockument::document_ref::DocumentRef;
+use clockument::document_ref::{DocumentId, DocumentRef};
 use future_form::Sendable;
 use rand::Rng;
 use rstest::fixture;
@@ -93,7 +93,7 @@ pub async fn setup_clockument(
             for _ in 0..dependencies {
                 let doc = make_doc(false, Vec::new());
                 let id = generate_sedimentree_id();
-                deps.push(DocumentRef::new(id, doc.get_heads().into()));
+                deps.push(DocumentRef::new(DocumentId(id), doc.get_heads().into()));
                 docs.push((id, doc))
             }
 
@@ -120,7 +120,7 @@ pub async fn setup_clockument(
                 }
                 let doc = make_doc(level == 0, deps);
                 let id = generate_sedimentree_id();
-                let ref_ = DocumentRef::new(id, doc.get_heads().into());
+                let ref_ = DocumentRef::new(DocumentId(id), doc.get_heads().into());
                 docs.push((id, doc));
                 ref_
             }
@@ -208,7 +208,7 @@ pub async fn none_have(targets: &PeerSet, doc_ref: &DocumentRef) -> bool {
 }
 
 pub fn ref_of(doc: &Automerge, id: SedimentreeId) -> DocumentRef {
-    DocumentRef::new(id, doc.get_heads().into())
+    DocumentRef::new(DocumentId(id), doc.get_heads().into())
 }
 
 #[derive(Error, Debug)]

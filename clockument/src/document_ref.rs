@@ -11,7 +11,7 @@ use crate::heads::Heads;
 
 // newtype this just to implement hydrate/reconcile
 #[derive(Clone, Debug, Copy, PartialEq, Eq, Hash)]
-pub struct DocumentId(SedimentreeId);
+pub struct DocumentId(pub SedimentreeId);
 
 impl FromStr for DocumentId {
     type Err = BadSedimentreeId;
@@ -56,11 +56,8 @@ pub struct DocumentRef {
 }
 
 impl DocumentRef {
-    pub fn new(id: SedimentreeId, heads: Heads) -> Self {
-        Self {
-            id: DocumentId(id),
-            heads,
-        }
+    pub fn new(id: DocumentId, heads: Heads) -> Self {
+        Self { id, heads }
     }
 
     pub fn id(&self) -> SedimentreeId {
@@ -131,7 +128,7 @@ mod tests {
     }
 
     fn r(id: u8, hs: &[u8]) -> DocumentRef {
-        DocumentRef::new(sid(id), heads(hs))
+        DocumentRef::new(DocumentId(sid(id)), heads(hs))
     }
 
     fn list_doc(refs: Vec<DocumentRef>) -> Automerge {

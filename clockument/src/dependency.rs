@@ -4,7 +4,8 @@ use std::{
 };
 
 use crate::{
-    dependency::ReconcileError::DidNotMaterialize, document_ref::DocumentRef,
+    dependency::ReconcileError::DidNotMaterialize,
+    document_ref::{DocumentId, DocumentRef},
     gated_storage::DocumentSyncer,
 };
 use async_trait::async_trait;
@@ -132,7 +133,7 @@ pub async fn reconcile_dependencies<
     let deps = get_dependencies(resolver.clone(), doc, heads_before, heads_after).await;
 
     for (id, (heads_before, heads_after)) in deps.0 {
-        let dep_ref = DocumentRef::new(id, heads_after.clone());
+        let dep_ref = DocumentRef::new(DocumentId(id), heads_after.clone());
         if visited.contains(&dep_ref) {
             continue;
         }
@@ -179,7 +180,7 @@ pub async fn reconcile_dependencies<
                 Ok(match res {
                     Reconciliation::Resolved { dependencies } => {
                         for (id, (heads_before, heads_after)) in dependencies.0 {
-                            let dep_ref = DocumentRef::new(id, heads_after.clone());
+                            let dep_ref = DocumentRef::new(DocumentId(id), heads_after.clone());
                             if visited.contains(&dep_ref) {
                                 continue;
                             }
