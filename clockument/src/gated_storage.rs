@@ -19,6 +19,7 @@ use subduction_core::{
 };
 use subduction_crypto::verified_meta::VerifiedMeta;
 use thiserror::Error;
+use tokio::sync::broadcast;
 
 use crate::{
     dependency::{
@@ -210,6 +211,7 @@ impl<
         dependency_resolver: Arc<Resolver>,
         minimized_store: Arc<MinimizedStore>,
     ) -> Self {
+        let (changes_tx, _) = broadcast::channel(256);
         Self {
             inner: GatedStorageInner {
                 inner_storage,
@@ -221,8 +223,15 @@ impl<
                 minimized_store,
                 sedimentree_locks: Default::default(),
                 claims: Default::default(),
+                changes_tx,
             },
         }
+    }
+
+    // TODO: test this
+    // TODO: probably just maintain an array of subscribers with separate mpscs
+    pub fn subscribe_changes(&self) -> broadcast::Receiver<ChangeNotification> {
+        self.inner.changes_tx.subscribe()
     }
 }
 
@@ -254,6 +263,7 @@ struct GatedStorageInner<
     // Because heads are unique across documents, we just map the CommitId and don't bother storing
     // the SedimentreeId.
     claims: Arc<tokio::sync::Mutex<HashMap<CommitId, Claims>>>,
+    changes_tx: broadcast::Sender<ChangeNotification>,
 }
 impl<
     InnerStorage: Storage<Sendable>,
@@ -275,6 +285,7 @@ impl<
             minimized_store: Arc::clone(&self.minimized_store),
             sedimentree_locks: Arc::clone(&self.sedimentree_locks),
             claims: Arc::clone(&self.claims),
+            changes_tx: self.changes_tx.clone(),
         }
     }
 }
@@ -293,6 +304,13 @@ pub enum GatedStorageError<
     Storage(InnerStorageError),
     #[error(transparent)]
     Automerge(AutomergeError),
+}
+
+#[derive(Debug, Clone)]
+pub struct ChangeNotification {
+    pub id: SedimentreeId,
+    // TODO: include heads if available
+    // pub new_heads: Heads,
 }
 
 impl<
@@ -317,7 +335,6 @@ impl<
         lock.lock_owned().await
     }
 
-    // TODO: Very very important. Explicitly lock clockuments while this is happening...
     async fn apply_commands(
         &self,
         id: SedimentreeId,
@@ -388,6 +405,12 @@ impl<
             }
         }
 
+        // TODO: we may need to diff the heads to avoid loops here? or maybe that's up to the caller to check
+        let _ = self
+            .changes_tx
+            .send(ChangeNotification { id })
+            .inspect_err(|e| tracing::error!("send error {e}"));
+
         // This seems unnecessary actually
         // TODO: Remove the type parameter referencing the MST
         // match self
@@ -436,45 +459,6 @@ impl<
         Self::apply_blobs(command_buffer.blobs(), &mut existing_doc)?;
         Ok((existing_doc, heads_before))
     }
-
-    // TODO: this is unecessary but save the code for tests
-    // async fn materialize_from_sedimentree_storage_and_apply_buffer(
-    //     &self,
-    //     id: SedimentreeId,
-    //     command_buffer: &CommandBuffer,
-    // ) -> Result<(Automerge, Heads), GatedStorageError<InnerStorage::Error, Cache::Error>> {
-    //     let mut blobs = Vec::new();
-
-    //     for verified in self
-    //         .inner_storage
-    //         .load_loose_commits(id)
-    //         .await
-    //         .map_err(|e| GatedStorageError::Storage(e))?
-    //     {
-    //         blobs.push(verified.blob().clone());
-    //     }
-
-    //     for verified in self
-    //         .inner_storage
-    //         .load_fragments(id)
-    //         .await
-    //         .map_err(|e| GatedStorageError::Storage(e))?
-    //     {
-    //         blobs.push(verified.blob().clone());
-    //     }
-
-    //     let mut doc = Automerge::new();
-
-    //     // Apply the existing data
-    //     Self::apply_blobs(blobs, &mut doc)?;
-
-    //     let heads_before = doc.get_heads().into();
-
-    //     // TODO: very very important; the data could change between the size check, apply, and here
-    //     // Apply the transient data
-    //     Self::apply_blobs(command_buffer.blobs(), &mut doc)?;
-    //     Ok((doc, heads_before))
-    // }
 
     pub fn apply_blobs(
         blobs: Vec<Blob>,
