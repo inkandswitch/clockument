@@ -142,6 +142,12 @@ impl From<Vec<ChangeHash>> for Heads {
     }
 }
 
+impl From<ChangeHash> for Heads {
+    fn from(value: ChangeHash) -> Self {
+        Self(vec![value])
+    }
+}
+
 impl From<Vec<CommitId>> for Heads {
     fn from(mut value: Vec<CommitId>) -> Self {
         value.sort();
