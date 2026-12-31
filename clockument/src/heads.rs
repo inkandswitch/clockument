@@ -127,6 +127,22 @@ impl Heads {
     pub fn contains(&self, other: &Heads) -> bool {
         other.0.iter().all(|x| self.0.contains(x))
     }
+
+    /// Advance the current heads by removing all of old_heads and then adding all of new_heads.
+    /// This is can be used to simplify the Heads array when we have a new set of heads available
+    /// that we *know* supercedes some old heads (for example before and after a commit).
+    pub fn advance(&mut self, old_heads: &Heads, new_heads: &Heads) {
+        let mut updated: Vec<ChangeHash> = self
+            .0
+            .iter()
+            .filter(|head| !old_heads.0.contains(head))
+            .cloned()
+            .collect();
+
+        updated.extend(new_heads.0.iter().cloned());
+
+        *self = Heads::from(updated);
+    }
 }
 
 impl From<Heads> for Vec<ChangeHash> {
