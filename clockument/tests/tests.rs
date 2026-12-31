@@ -286,7 +286,7 @@ async fn dependencies_first_then_root_persists(
         &set,
         &docs
             .iter()
-            .filter(|p| p.0 != root_ref.id())
+            .filter(|p| p.0 != root_ref.id().0)
             .cloned()
             .collect(),
     )
@@ -692,7 +692,7 @@ async fn reconnected_peer_catches_up(
     let new_dep_ref = ref_of(&new_dep, generate_sedimentree_id());
     let root_doc = add_dependency(&root_doc, new_dep_ref.clone());
     let root_ref = ref_of(&root_doc, root);
-    set[0].store_doc(new_dep, new_dep_ref.id()).await;
+    set[0].store_doc(new_dep, new_dep_ref.id().0).await;
     set[0].track_insert(&root_ref).await;
     set[0].store_doc(root_doc, root).await;
 

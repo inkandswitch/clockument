@@ -464,7 +464,7 @@ impl Peer for SubductionPeer {
         self.sync_count.load(Ordering::Relaxed)
     }
     async fn has_heads(&self, doc: &DocumentRef) -> bool {
-        self.cache.has_heads(doc.id(), doc.heads()).await.unwrap()
+        self.cache.has_heads(doc.id().0, doc.heads()).await.unwrap()
     }
     async fn track_insert(&self, doc: &DocumentRef) {
         match &self.storage {

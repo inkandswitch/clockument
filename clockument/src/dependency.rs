@@ -414,13 +414,13 @@ async fn get_dependencies<Resolver: DependencyResolver>(
             if heads_before == heads_after {
                 depmap
                     .0
-                    .insert(dep.id(), (dep.heads().clone(), dep.heads().clone()));
+                    .insert(dep.id().0, (dep.heads().clone(), dep.heads().clone()));
             }
             // Otherwise, start by assuming we just added the dependency. We'll check the parent's heads_before later if needed.
             else {
                 depmap
                     .0
-                    .insert(dep.id(), (Default::default(), dep.heads().clone()));
+                    .insert(dep.id().0, (Default::default(), dep.heads().clone()));
             }
         }
     }
@@ -437,7 +437,7 @@ async fn get_dependencies<Resolver: DependencyResolver>(
         for dep in dependencies_before {
             let entry = depmap
                 .0
-                .entry(dep.id())
+                .entry(dep.id().0)
                 .or_insert((Heads::default(), Heads::default()));
             entry.0 = dep.heads().clone();
         }

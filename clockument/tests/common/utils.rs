@@ -125,7 +125,7 @@ pub async fn setup_clockument(
                 ref_
             }
 
-            populate_node(0, levels, branching_factor, &mut docs).id()
+            populate_node(0, levels, branching_factor, &mut docs).id().0
         }
     };
 

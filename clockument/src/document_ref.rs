@@ -61,8 +61,8 @@ impl DocumentRef {
         Self { id, heads }
     }
 
-    pub fn id(&self) -> SedimentreeId {
-        self.id.0
+    pub fn id(&self) -> DocumentId {
+        DocumentId(self.id.0)
     }
 
     pub fn heads(&self) -> &Heads {
@@ -120,8 +120,8 @@ mod tests {
         heads: Heads,
     }
 
-    fn sid(n: u8) -> SedimentreeId {
-        SedimentreeId::from_bytes([n; 32])
+    fn sid(n: u8) -> DocumentId {
+        DocumentId(SedimentreeId::from_bytes([n; 32]))
     }
 
     fn heads(ns: &[u8]) -> Heads {
@@ -129,7 +129,7 @@ mod tests {
     }
 
     fn r(id: u8, hs: &[u8]) -> DocumentRef {
-        DocumentRef::new(DocumentId(sid(id)), heads(hs))
+        DocumentRef::new(sid(id), heads(hs))
     }
 
     fn list_doc(refs: Vec<DocumentRef>) -> Automerge {
@@ -223,7 +223,7 @@ mod tests {
     #[test]
     fn key_is_the_document_id() {
         let d = r(4, &[1]);
-        assert!(matches!(d.key(), LoadKey::Found(k) if k == sid(4)));
+        assert!(matches!(d.key(), LoadKey::Found(k) if k == sid(4).0));
     }
 
     #[test]
