@@ -155,6 +155,12 @@ impl From<Vec<CommitId>> for Heads {
     }
 }
 
+impl AsRef<[ChangeHash]> for Heads {
+    fn as_ref(&self) -> &[ChangeHash] {
+        &self.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
