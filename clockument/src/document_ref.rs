@@ -5,12 +5,13 @@ use autosurgeon::{
     reconcile::{LoadKey, MapReconciler, NoKey},
 };
 use sedimentree_core::id::{BadSedimentreeId, SedimentreeId};
+use serde::{Deserialize, Serialize};
 use std::{fmt::Display, str::FromStr};
 
 use crate::heads::Heads;
 
 // newtype this just to implement hydrate/reconcile
-#[derive(Clone, Debug, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DocumentId(pub SedimentreeId);
 
 impl FromStr for DocumentId {
@@ -49,7 +50,7 @@ impl Reconcile for DocumentId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Hydrate)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Hydrate, Serialize, Deserialize)]
 pub struct DocumentRef {
     id: DocumentId,
     heads: Heads,

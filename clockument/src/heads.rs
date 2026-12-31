@@ -5,9 +5,10 @@ use autosurgeon::Reconciler;
 use autosurgeon::reconcile::SeqReconciler;
 use autosurgeon::{Hydrate, HydrateError, ReadDoc, Reconcile, hydrate_prop};
 use sedimentree_core::loose_commit::id::CommitId;
+use serde::{Deserialize, Serialize};
 
 // todo: should this be nonempty?
-#[derive(Debug, Clone, Hash, Default)]
+#[derive(Debug, Clone, Hash, Default, Serialize, Deserialize)]
 pub struct Heads(Vec<ChangeHash>);
 
 impl Display for Heads {

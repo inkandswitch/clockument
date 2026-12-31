@@ -239,6 +239,7 @@ dependencies = [
  "rand 0.10.3",
  "rstest",
  "sedimentree_core",
+ "serde",
  "subduction_core",
  "subduction_crypto",
  "thiserror",
